@@ -262,18 +262,19 @@ func TestSentReceiptMySQLIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.db.ExecContext(context.Background(), `DELETE FROM bridge_module_outbox WHERE id=? AND device=?`, id, dev)
+	defer s.db.ExecContext(context.Background(), `DELETE FROM bridge_message_events WHERE device=?`, dev)
 	ack := bridge.ModuleAckItem{ID: id, Status: "sent", ChatRecordID: 752025}
 	req := bridge.ModuleAckRequest{Device: dev, WxID: "Owner", Items: []bridge.ModuleAckItem{ack}}
 	first, err := s.ackCurrentReplyActions(ctx, req)
-	if err != nil || len(first) != 1 {
+	if err != nil || len(first.Items) != 1 || len(first.Events) != 1 || first.Events[0].Sequence <= 0 || first.Events[0].ChatRecordID != ack.ChatRecordID {
 		t.Fatalf("first commit: %+v %v", first, err)
 	}
 	again, err := s.ackCurrentReplyActions(ctx, req)
-	if err != nil || len(again) != 0 {
+	if err != nil || len(again.Items) != 0 || len(again.Events) != 0 || again.Receipt == nil || *again.Receipt != first.Items[0] {
 		t.Fatalf("second mutation: %+v %v", again, err)
 	}
 	got, found, err := s.FindSentReceipt(ctx, dev, "Owner", ack)
-	if err != nil || !found || got != first[0] {
+	if err != nil || !found || got != first.Items[0] {
 		t.Fatalf("saved receipt: %+v %v %v", got, found, err)
 	}
 	for _, pair := range [][2]string{{dev, "owner"}, {strings.ToUpper(dev), "Owner"}} {
@@ -285,6 +286,72 @@ func TestSentReceiptMySQLIntegration(t *testing.T) {
 	wrong.ChatRecordID++
 	if _, ok, err := s.FindSentReceipt(ctx, dev, "Owner", wrong); err != nil || ok {
 		t.Fatalf("wrong message: %v %v", ok, err)
+	}
+	// Simulate a pre-upgrade sent row whose historical insert was lost.
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM bridge_message_events WHERE id=? AND device=?`, first.Events[0].Sequence, dev); err != nil {
+		t.Fatal(err)
+	}
+	for _, replay := range []bridge.ModuleAckRequest{
+		{Device: dev, WxID: "owner", Items: req.Items},
+		{Device: dev, WxID: req.WxID, Items: []bridge.ModuleAckItem{wrong}},
+	} {
+		if got, err := s.ackCurrentReplyActions(ctx, replay); err != nil || len(got.Events) != 0 || got.Receipt != nil {
+			t.Fatalf("invalid repair: %+v %v", got, err)
+		}
+	}
+	repaired, err := s.ackCurrentReplyActions(ctx, req)
+	if err != nil || len(repaired.Items) != 0 || len(repaired.Events) != 1 || repaired.Events[0].EventKey != first.Events[0].EventKey {
+		t.Fatalf("repair: %+v %v", repaired, err)
+	}
+	if _, err := s.ackCurrentReplyActions(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	live, err := s.ListLiveEventsAfter(ctx, first.Events[0].Sequence, dev, 10)
+	if err != nil || len(live) != 1 || live[0].Sequence != repaired.Events[0].Sequence {
+		t.Fatalf("SSE history: %+v %v", live, err)
+	}
+	// Normal chat views hide ACKs. A gateway recovering this device must see
+	// the durable queue source, including when an owner filter is applied.
+	filter := bridge.MessageFilter{Device: dev, OwnerWxID: req.WxID, Limit: 10}
+	if messages, err := s.ListMessages(ctx, filter); err != nil || len(messages) != 0 {
+		t.Fatalf("ACK exposed in chat view: %d %v", len(messages), err)
+	}
+	filter.IncludeQueueACK = true
+	if messages, err := s.ListMessages(ctx, filter); err != nil || len(messages) != 1 || messages[0].SourceID != fmt.Sprintf("outbox:%d", id) {
+		t.Fatalf("missing recovery ACK: %d %v", len(messages), err)
+	}
+	// History and live publication must both use first-observation provenance,
+	// not a supplied wire generation or a later session's current generation.
+	inbound := bridge.MessageEvent{Device: dev, ID: "17", OwnerWxID: req.WxID, From: "peer", To: req.WxID, Direction: "recv", Text: "fixture", MessageType: 1, CreateTime: time.Now().Unix(), AccountGeneration: 99, SourceProvenance: &bridge.RecoverySource{Epoch: 7}}
+	stored, err := s.RecordInboundEvent(ctx, inbound)
+	if err != nil || stored.AccountGeneration != 7 {
+		t.Fatalf("generation projection: %d %v", stored.AccountGeneration, err)
+	}
+	filter.IncludeQueueACK = false
+	if messages, err := s.ListMessages(ctx, filter); err != nil || len(messages) != 1 || messages[0].AccountGeneration != 7 {
+		t.Fatalf("history generation: %d %v", len(messages), err)
+	}
+	// A mixed batch can both commit a new send and repair an older sent row.
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM bridge_message_events WHERE id=? AND device=?`, repaired.Events[0].Sequence, dev); err != nil {
+		t.Fatal(err)
+	}
+	other, err := s.db.ExecContext(ctx, `INSERT INTO bridge_module_outbox(device,owner_wxid,wxid,text,status,attempt_count) VALUES (?, 'Owner','peer','test','leased',1)`, dev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := other.LastInsertId()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.db.ExecContext(context.Background(), `DELETE FROM bridge_module_outbox WHERE id=? AND device=?`, second, dev)
+	batch := req
+	batch.Items = []bridge.ModuleAckItem{ack, {ID: second, Status: "sent", ChatRecordID: ack.ChatRecordID + 1}}
+	mixed, err := s.ackCurrentReplyActions(ctx, batch)
+	if err != nil || len(mixed.Items) != 1 || mixed.Items[0].ID != second || len(mixed.Events) != 2 || mixed.Receipt != nil {
+		t.Fatalf("mixed repair: %+v %v", mixed, err)
+	}
+	if duplicate, err := s.ackCurrentReplyActions(ctx, batch); err != nil || len(duplicate.Items)+len(duplicate.Events) != 0 {
+		t.Fatalf("duplicate batch: %+v %v", duplicate, err)
 	}
 	if _, err := s.db.ExecContext(ctx, `UPDATE bridge_module_outbox SET status='cancelled' WHERE id=?`, id); err != nil {
 		t.Fatal(err)

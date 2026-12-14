@@ -387,9 +387,12 @@ func (s *Service) Ingest(ctx context.Context, event MessageEvent) (result *Inges
 			return ErrAccountSession
 		}
 		event.OwnerWxID = owner
-		event.SourceReceipt, event.SourceProvenance = "", nil
+		event.SourceReceipt, event.SourceProvenance, event.AccountGeneration = "", nil, 0
 		if err := s.captureRecoverySource(ctx, &event); err != nil {
 			return err
+		}
+		if event.SourceProvenance != nil {
+			event.AccountGeneration = event.SourceProvenance.Epoch
 		}
 		result, err = s.ingest(ctx, event)
 		return err

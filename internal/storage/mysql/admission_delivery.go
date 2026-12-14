@@ -35,14 +35,23 @@ func (s *Store) PollReplyActions(ctx context.Context, req bridge.ModulePollReque
 	})
 	return
 }
-func (s *Store) AckReplyActions(ctx context.Context, req bridge.ModuleAckRequest) (items []bridge.ModuleOutboxItem, err error) {
+
+func (s *Store) AckReplyActions(ctx context.Context, req bridge.ModuleAckRequest) ([]bridge.ModuleOutboxItem, error) {
+	commit, err := s.AckReplyActionsWithEvents(ctx, req)
+	return commit.Items, err
+}
+
+func (s *Store) AckReplyActionsWithEvents(ctx context.Context, req bridge.ModuleAckRequest) (commit bridge.AckCommit, err error) {
 	err = s.WithDeviceAccountLock(ctx, req.Device, func(ctx context.Context) error {
 		if err := s.checkCurrentAdmission(ctx, req.Device, req.WxID, req.APIKey, req.AccountSession, true); err != nil {
 			return err
 		}
 		var e error
-		items, e = s.ackCurrentReplyActions(ctx, req)
-		return e
+		commit, e = s.ackCurrentReplyActions(ctx, req)
+		if e != nil {
+			return &bridge.AckPersistenceError{Err: e}
+		}
+		return nil
 	})
 	return
 }

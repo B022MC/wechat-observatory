@@ -301,14 +301,15 @@ func (s *HTTPServer) messages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	filter := MessageFilter{
-		Device:     strings.TrimSpace(r.URL.Query().Get("device")),
-		WxID:       strings.TrimSpace(r.URL.Query().Get("wxid")),
-		OwnerWxID:  strings.TrimSpace(r.URL.Query().Get("owner_wxid")),
-		ChatID:     strings.TrimSpace(r.URL.Query().Get("chat_id")),
-		ChatKind:   strings.TrimSpace(r.URL.Query().Get("chat_kind")),
-		AfterID:    afterID,
-		AfterIDSet: strings.TrimSpace(r.URL.Query().Get("after_id")) != "",
-		Limit:      queryLimit(r, 100),
+		IncludeQueueACK: r.URL.Query().Get("include_queue_ack") == "1",
+		Device:          strings.TrimSpace(r.URL.Query().Get("device")),
+		WxID:            strings.TrimSpace(r.URL.Query().Get("wxid")),
+		OwnerWxID:       strings.TrimSpace(r.URL.Query().Get("owner_wxid")),
+		ChatID:          strings.TrimSpace(r.URL.Query().Get("chat_id")),
+		ChatKind:        strings.TrimSpace(r.URL.Query().Get("chat_kind")),
+		AfterID:         afterID,
+		AfterIDSet:      strings.TrimSpace(r.URL.Query().Get("after_id")) != "",
+		Limit:           queryLimit(r, 100),
 	}
 	if filter.OwnerWxID == "" && filter.Device != "" {
 		filter.OwnerWxID = s.service.deviceWxID(r.Context(), filter.Device)
@@ -710,6 +711,10 @@ func moduleErrorStatus(err error) int {
 	}
 	if errors.Is(err, ErrAccountSession) || errors.Is(err, ErrDeviceStandby) {
 		return http.StatusConflict
+	}
+	var persistenceError *AckPersistenceError
+	if errors.As(err, &persistenceError) {
+		return http.StatusServiceUnavailable
 	}
 	return http.StatusBadRequest
 }

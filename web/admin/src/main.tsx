@@ -72,6 +72,7 @@ const RAW_PROVIDER_MODULE_ACK = "module_ack";
 const CONTACT_SNAPSHOT_LIMIT = 10000;
 
 type ContactFilter = "all" | "direct" | "room" | "messages";
+type ChatHistory = { version: number; status: "ready" | "error"; rows: StoredMessage[] };
 type ThemeMode = "light" | "dark";
 
 function resolveTheme(): ThemeMode {
@@ -88,7 +89,7 @@ function App() {
   const [modules, setModules] = React.useState<ModuleStatus[]>([]);
   const [apiKeys, setApiKeys] = React.useState<ApiKey[]>([]);
   const [contacts, setContacts] = React.useState<ModuleContact[]>([]);
-  const [messages, setMessages] = React.useState<StoredMessage[]>([]);
+  const [chatHistory, setChatHistory] = React.useState<ChatHistory | null>(null);
   const [recentMessages, setRecentMessages] = React.useState<StoredMessage[]>([]);
   const [selectedDevice, setSelectedDevice] = React.useState("");
   const [selectedWxid, setSelectedWxid] = React.useState("");
@@ -125,8 +126,10 @@ function App() {
   accountScope.current.update(selectedDevice, selectedOwnerWxid, selectedGeneration);
   accountScope.current.selectChat(selectedWxid);
   const messageListRef = React.useRef<HTMLDivElement>(null);
-  const loadedMessageChatRef = React.useRef("");
-  const pendingBottomScrollChatRef = React.useRef("");
+  const chatVersion = accountScope.current.chatVersion;
+  const currentHistory = chatHistory?.version === chatVersion ? chatHistory : null;
+  const messages = currentHistory?.rows ?? [];
+  const pendingBottomScrollChatRef = React.useRef<number | null>(null);
 
   React.useEffect(() => {
     document.documentElement.classList.toggle("dark", theme === "dark");
@@ -265,32 +268,34 @@ function App() {
 
   const refreshMessages = React.useCallback(
     async (device: string, wxid: string, ownerWxid = selectedOwnerWxid) => {
-      if (!adminPassword || !device || !wxid) {
-        loadedMessageChatRef.current = "";
-        setMessages([]);
-        return [] as StoredMessage[];
-      }
+      if (!adminPassword || !device || !wxid || accountScope.current.chatVersion !== chatVersion) return;
       const ticket = accountScope.current.begin("messages", device, ownerWxid, wxid);
-      if (!ticket) return [] as StoredMessage[];
-      const contact = contacts.find((item) => item.wxid === wxid);
-      const payload = await getMessages({
-        password: adminPassword,
-        device,
-        wxid,
-        ownerWxid,
-        chatId: wxid,
-        chatKind: chatKindForContact(wxid, contact),
-        limit: 180
-      });
-      if (!accountScope.current.matches(ticket)) {
-        return [] as StoredMessage[];
+      if (!ticket) return;
+      // Keep the scroll position during same-chat refreshes, never across selections.
+      setChatHistory((current) => current?.version === chatVersion && current.status === "ready" ? current : null);
+      try {
+        const contact = contacts.find((item) => item.wxid === wxid);
+        const payload = await getMessages({
+          password: adminPassword,
+          device,
+          wxid,
+          ownerWxid,
+          chatId: wxid,
+          chatKind: chatKindForContact(wxid, contact),
+          limit: 180
+        });
+        if (!accountScope.current.matches(ticket)) return;
+        const rows = (payload.messages || []).filter((row) =>
+          belongsToAccount(row, device, ownerWxid) && messageChatId(row) === wxid && row.raw_provider !== RAW_PROVIDER_MODULE_ACK
+        ).reverse();
+        setChatHistory({ version: chatVersion, status: "ready", rows });
+      } catch {
+        if (accountScope.current.matches(ticket)) {
+          setChatHistory({ version: chatVersion, status: "error", rows: [] });
+        }
       }
-      const nextMessages = (payload.messages || []).filter((row) => belongsToAccount(row, device, ownerWxid)).reverse();
-      loadedMessageChatRef.current = wxid;
-      setMessages(nextMessages);
-      return nextMessages;
     },
-    [adminPassword, contacts, selectedOwnerWxid, selectedGeneration]
+    [adminPassword, chatVersion, contacts, selectedOwnerWxid]
   );
 
   const refreshRecentMessages = React.useCallback(
@@ -310,7 +315,9 @@ function App() {
       if (!accountScope.current.matches(ticket)) {
         return [] as StoredMessage[];
       }
-      const nextMessages = (payload.messages || []).filter((row) => belongsToAccount(row, device, ownerWxid));
+      const nextMessages = (payload.messages || []).filter((row) =>
+        belongsToAccount(row, device, ownerWxid) && row.raw_provider !== RAW_PROVIDER_MODULE_ACK
+      );
       setRecentMessages(nextMessages);
       return nextMessages;
     },
@@ -352,16 +359,19 @@ function App() {
   }, [adminPassword, refreshApiKeys, refreshContacts, refreshMessages, refreshModules, refreshRecentMessages, selectedDevice, selectedWxid]);
 
   React.useLayoutEffect(() => {
-    loadedMessageChatRef.current = "";
-    pendingBottomScrollChatRef.current = "";
+    pendingBottomScrollChatRef.current = null;
     setContacts([]);
-    setMessages([]);
+    setChatHistory(null);
     setRecentMessages([]);
     setSelectedWxid("");
+  }, [selectedScopeKey]);
+
+  // Contact filters can also switch the selected chat without a click.
+  React.useLayoutEffect(() => {
     setDraft("");
     setSendOpen(false);
     setSending(false);
-  }, [selectedScopeKey]);
+  }, [chatVersion]);
 
   React.useEffect(() => {
     if (!selectedDevice) {
@@ -389,29 +399,19 @@ function App() {
   }, [contacts, selectedWxid, visibleContacts]);
 
   React.useEffect(() => {
-    if (!selectedDevice || !selectedWxid) {
-      setMessages([]);
+    if (!adminPassword || !selectedDevice || !selectedWxid || !selectedOwnerWxid) {
+      setChatHistory(null);
       return;
     }
-    void refreshMessages(selectedDevice, selectedWxid, selectedOwnerWxid).catch((error) => {
-      setNotice(error instanceof Error ? error.message : "消息刷新失败");
-    });
-  }, [refreshMessages, selectedDevice, selectedOwnerWxid, selectedWxid]);
+    void refreshMessages(selectedDevice, selectedWxid, selectedOwnerWxid);
+  }, [adminPassword, refreshMessages, selectedDevice, selectedOwnerWxid, selectedWxid]);
 
   React.useLayoutEffect(() => {
     const messageList = messageListRef.current;
-    if (
-      !messageList ||
-      !selectedWxid ||
-      messages.length === 0 ||
-      loadedMessageChatRef.current !== selectedWxid ||
-      pendingBottomScrollChatRef.current !== selectedWxid
-    ) {
-      return;
-    }
+    if (!messageList || currentHistory?.status !== "ready" || pendingBottomScrollChatRef.current !== chatVersion) return;
     messageList.scrollTop = messageList.scrollHeight;
-    pendingBottomScrollChatRef.current = "";
-  }, [messages, selectedWxid]);
+    pendingBottomScrollChatRef.current = null;
+  }, [currentHistory, chatVersion]);
 
   React.useEffect(() => {
     if (!selectedDevice) {
@@ -426,7 +426,7 @@ function App() {
   React.useEffect(() => {
     if (!autoRefresh || !selectedDevice) return;
     const timer = window.setInterval(() => {
-      void refreshMessages(selectedDevice, selectedWxid, selectedOwnerWxid).catch(() => undefined);
+      void refreshMessages(selectedDevice, selectedWxid, selectedOwnerWxid);
       void refreshRecentMessages(selectedDevice, selectedOwnerWxid).catch(() => undefined);
       void refreshModules().catch(() => undefined);
     }, 5000);
@@ -452,7 +452,7 @@ function App() {
         void refreshContacts(selectedDevice, selectedOwnerWxid).catch(() => undefined);
         void refreshRecentMessages(selectedDevice, selectedOwnerWxid).catch(() => undefined);
         if (selectedWxid && liveEventTouchesChat(payload, selectedWxid)) {
-          void refreshMessages(selectedDevice, selectedWxid, selectedOwnerWxid).catch(() => undefined);
+          void refreshMessages(selectedDevice, selectedWxid, selectedOwnerWxid);
           setNotice(`实时消息 ${formatBeijingClock()}`);
         }
       } catch {
@@ -474,34 +474,31 @@ function App() {
     accountScope.current.update(device, nextOwnerWxid, active?.account_generation ?? 0);
     setSelectedDevice(device);
     setContacts([]);
-    setMessages([]);
+    setChatHistory(null);
     setRecentMessages([]);
     setSelectedWxid("");
-    loadedMessageChatRef.current = "";
-    pendingBottomScrollChatRef.current = "";
+    pendingBottomScrollChatRef.current = null;
   };
 
   const selectChat = (wxid: string) => {
-    pendingBottomScrollChatRef.current = wxid;
     accountScope.current.selectChat(wxid);
-    setSending(false);
-    setDraft("");
-    setSendOpen(false);
+    pendingBottomScrollChatRef.current = accountScope.current.chatVersion;
+    if (selectedWxid !== wxid) setChatHistory(null);
     setSelectedWxid(wxid);
-    if (selectedWxid === wxid && loadedMessageChatRef.current === wxid) {
+    if (selectedWxid === wxid && currentHistory?.status === "ready") {
       window.requestAnimationFrame(() => {
         const messageList = messageListRef.current;
-        if (messageList && pendingBottomScrollChatRef.current === wxid) {
+        if (messageList && pendingBottomScrollChatRef.current === chatVersion) {
           messageList.scrollTop = messageList.scrollHeight;
-          pendingBottomScrollChatRef.current = "";
+          pendingBottomScrollChatRef.current = null;
         }
       });
     }
   };
 
   const cancelPendingBottomScroll = () => {
-    if (pendingBottomScrollChatRef.current === selectedWxid) {
-      pendingBottomScrollChatRef.current = "";
+    if (pendingBottomScrollChatRef.current === chatVersion) {
+      pendingBottomScrollChatRef.current = null;
     }
   };
 
@@ -516,14 +513,11 @@ function App() {
     }
   };
 
-  const openSendDialog = (contact?: ModuleContact) => {
+  const openSendDialog = () => {
 	if (selectedModuleOffline) {
 	  setNotice("当前微信离线，不能创建发送任务");
 	  return;
 	}
-    if (contact) {
-      setSelectedWxid(contact.wxid);
-    }
     setDraft("");
     setSendOpen(true);
   };
@@ -555,7 +549,7 @@ function App() {
       void refreshModules().catch(() => undefined);
       window.setTimeout(() => {
         if (!accountScope.current.matches(ticket)) return;
-        void refreshMessages(sentDevice, sentWxid, selectedOwnerWxid).catch(() => undefined);
+        void refreshMessages(sentDevice, sentWxid, selectedOwnerWxid);
         void refreshModules().catch(() => undefined);
       }, 800);
     } catch (error) {
@@ -973,6 +967,7 @@ function App() {
                 </div>
 
                 <div
+                  key={chatVersion}
                   ref={messageListRef}
                   onPointerDown={cancelPendingBottomScroll}
                   onScroll={cancelPendingBottomScroll}
@@ -982,6 +977,18 @@ function App() {
                 >
                   {!selectedWxid ? (
                     <EmptyState icon={<MessageCircle className="h-5 w-5" />} text="请从好友列表选择一个对象" />
+                  ) : !currentHistory ? (
+                    <div role="status">
+                      <EmptyState icon={<RefreshCw className="h-5 w-5 animate-spin" />} text="正在加载消息…" />
+                    </div>
+                  ) : currentHistory.status === "error" ? (
+                    <div role="alert" className="grid justify-items-center gap-2 py-6 text-sm text-muted-foreground">
+                      消息加载失败
+                      <Button variant="outline" onClick={() => void refreshMessages(selectedDevice, selectedWxid, selectedOwnerWxid)}>
+                        <RefreshCw className="h-4 w-4" />
+                        重试
+                      </Button>
+                    </div>
                   ) : messages.length === 0 ? (
                     <EmptyState icon={<MessageCircle className="h-5 w-5" />} text="当前好友暂无消息记录" />
                   ) : (

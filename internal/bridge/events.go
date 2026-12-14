@@ -25,34 +25,35 @@ const (
 )
 
 type MessageEvent struct {
-	SourceReceipt    string          `json:"source_receipt,omitempty"`
-	SourceProvenance *RecoverySource `json:"-"`
-	AccountSession   string          `json:"account_session,omitempty"`
-	Sequence         int64           `json:"-"`
-	EventKey         string          `json:"event_key,omitempty"`
-	APIKey           string          `json:"api_key,omitempty"`
-	ID               string          `json:"id"`
-	EventID          int64           `json:"event_id"`
-	ChatRecordID     int64           `json:"chat_record_id"`
-	Device           string          `json:"device"`
-	OwnerWxID        string          `json:"owner_wxid,omitempty"`
-	From             string          `json:"from"`
-	To               string          `json:"to"`
-	RoomID           string          `json:"room_id"`
-	Sender           string          `json:"sender"`
-	Text             string          `json:"text"`
-	MessageType      int32           `json:"message_type"`
-	MediaKind        string          `json:"media_kind,omitempty"`
-	MediaMime        string          `json:"media_mime,omitempty"`
-	MediaName        string          `json:"media_name,omitempty"`
-	MediaURL         string          `json:"media_url,omitempty"`
-	MediaSize        int64           `json:"media_size,omitempty"`
-	MediaBase64      string          `json:"media_base64,omitempty"`
-	CreateTime       int64           `json:"create_time"`
-	Direction        Direction       `json:"direction"`
-	RawProvider      string          `json:"raw_provider"`
-	ChatKind         ChatKind        `json:"chat_kind,omitempty"`
-	Conversation     string          `json:"chat_id,omitempty"`
+	AccountGeneration int64           `json:"account_generation,omitempty"`
+	SourceReceipt     string          `json:"source_receipt,omitempty"`
+	SourceProvenance  *RecoverySource `json:"-"`
+	AccountSession    string          `json:"account_session,omitempty"`
+	Sequence          int64           `json:"-"`
+	EventKey          string          `json:"event_key,omitempty"`
+	APIKey            string          `json:"api_key,omitempty"`
+	ID                string          `json:"id"`
+	EventID           int64           `json:"event_id"`
+	ChatRecordID      int64           `json:"chat_record_id"`
+	Device            string          `json:"device"`
+	OwnerWxID         string          `json:"owner_wxid,omitempty"`
+	From              string          `json:"from"`
+	To                string          `json:"to"`
+	RoomID            string          `json:"room_id"`
+	Sender            string          `json:"sender"`
+	Text              string          `json:"text"`
+	MessageType       int32           `json:"message_type"`
+	MediaKind         string          `json:"media_kind,omitempty"`
+	MediaMime         string          `json:"media_mime,omitempty"`
+	MediaName         string          `json:"media_name,omitempty"`
+	MediaURL          string          `json:"media_url,omitempty"`
+	MediaSize         int64           `json:"media_size,omitempty"`
+	MediaBase64       string          `json:"media_base64,omitempty"`
+	CreateTime        int64           `json:"create_time"`
+	Direction         Direction       `json:"direction"`
+	RawProvider       string          `json:"raw_provider"`
+	ChatKind          ChatKind        `json:"chat_kind,omitempty"`
+	Conversation      string          `json:"chat_id,omitempty"`
 }
 
 func (e MessageEvent) Validate() error {

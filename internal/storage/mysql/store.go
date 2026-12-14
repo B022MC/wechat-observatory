@@ -850,11 +850,11 @@ func (s *Store) LookupDeviceByWxID(ctx context.Context, wxid string) (config.Dev
 }
 
 func (s *Store) RecordInboundEvent(ctx context.Context, event bridge.MessageEvent) (bridge.MessageEvent, error) {
-	return s.recordMessageEvent(ctx, event)
+	return recordMessageEvent(ctx, s.executor(ctx), event)
 }
 
 func (s *Store) RecordOutboundEvent(ctx context.Context, event bridge.MessageEvent) (bridge.MessageEvent, error) {
-	return s.recordMessageEvent(ctx, event)
+	return recordMessageEvent(ctx, s.executor(ctx), event)
 }
 
 func (s *Store) RecordModuleActivity(ctx context.Context, activity bridge.ModuleActivity) error {
@@ -1248,38 +1248,9 @@ const leaseOutboxItemStatement = `
 
 const ackOutboxItemStatement = `
 	UPDATE bridge_module_outbox
-	SET status = ?, last_error = ?, chat_record_id = COALESCE(?, chat_record_id), lease_until = NULL
-	WHERE id = ? AND device = ? AND (? = '' OR BINARY owner_wxid = BINARY ?)
+	SET status = ?, last_error = ?, chat_record_id = ?, lease_until = NULL
+	WHERE id = ? AND BINARY device = BINARY ? AND BINARY owner_wxid = BINARY ?
 		AND status = 'leased'`
-
-func (s *Store) ackCurrentReplyActions(ctx context.Context, req bridge.ModuleAckRequest) ([]bridge.ModuleOutboxItem, error) {
-	ids := make([]int64, 0, len(req.Items))
-	for _, item := range req.Items {
-		result, err := s.executor(ctx).ExecContext(ctx, ackOutboxItemStatement,
-			item.Status,
-			nullString(item.Error),
-			nullInt64(item.ChatRecordID),
-			item.ID,
-			strings.TrimSpace(req.Device),
-			strings.TrimSpace(req.WxID),
-			strings.TrimSpace(req.WxID),
-		)
-		if err != nil {
-			return nil, err
-		}
-		updated, err := result.RowsAffected()
-		if err != nil {
-			return nil, err
-		}
-		if updated == 1 && item.ID > 0 {
-			ids = append(ids, item.ID)
-		}
-	}
-	if len(ids) == 0 {
-		return []bridge.ModuleOutboxItem{}, nil
-	}
-	return s.listOutboxItemsForDevice(ctx, ids, req.Device)
-}
 
 func (s *Store) findOutboxItem(ctx context.Context, id int64) (bridge.ModuleOutboxItem, error) {
 	rows, err := s.executor(ctx).QueryContext(ctx, `
@@ -1303,10 +1274,17 @@ func (s *Store) findOutboxItem(ctx context.Context, id int64) (bridge.ModuleOutb
 }
 
 func (s *Store) FindSentReceipt(ctx context.Context, device, owner string, ack bridge.ModuleAckItem) (bridge.ModuleOutboxItem, bool, error) {
-	item, err := scanOutboxItem(s.executor(ctx).QueryRowContext(ctx, `
+	return findSentReceipt(ctx, s.executor(ctx), device, owner, ack)
+}
+
+func findSentReceipt(ctx context.Context, exec sqlExecutor, device, owner string, ack bridge.ModuleAckItem) (bridge.ModuleOutboxItem, bool, error) {
+	if ack.Status != "sent" || ack.ID <= 0 || ack.ChatRecordID <= 0 || ack.Error != "" {
+		return bridge.ModuleOutboxItem{}, false, nil
+	}
+	item, err := scanOutboxItem(exec.QueryRowContext(ctx, `
 		SELECT id, device, owner_wxid, wxid, text, chat_record_id, status, attempt_count, last_error, created_at, updated_at
 		FROM bridge_module_outbox WHERE id = ? AND BINARY device = BINARY ? AND BINARY owner_wxid = BINARY ?
-			AND status = 'sent' AND chat_record_id = ?`, ack.ID, device, owner, ack.ChatRecordID))
+			AND status = 'sent' AND last_error IS NULL AND chat_record_id = ?`, ack.ID, device, owner, ack.ChatRecordID))
 	if errors.Is(err, sql.ErrNoRows) {
 		return bridge.ModuleOutboxItem{}, false, nil
 	}
@@ -1314,10 +1292,14 @@ func (s *Store) FindSentReceipt(ctx context.Context, device, owner string, ack b
 }
 
 func (s *Store) listOutboxItems(ctx context.Context, ids []int64) ([]bridge.ModuleOutboxItem, error) {
-	return s.listOutboxItemsForDevice(ctx, ids, "")
+	return listOutboxItemsForDevice(ctx, s.executor(ctx), ids, "")
 }
 
-func (s *Store) listOutboxItemsForDevice(ctx context.Context, ids []int64, device string) ([]bridge.ModuleOutboxItem, error) {
+type outboxQuerier interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}
+
+func listOutboxItemsForDevice(ctx context.Context, exec outboxQuerier, ids []int64, device string) ([]bridge.ModuleOutboxItem, error) {
 	ids = positiveIDs(ids)
 	if len(ids) == 0 {
 		return []bridge.ModuleOutboxItem{}, nil
@@ -1333,7 +1315,7 @@ func (s *Store) listOutboxItemsForDevice(ctx context.Context, ids []int64, devic
 		deviceFilter = " AND device = ?"
 		args = append(args, device)
 	}
-	rows, err := s.executor(ctx).QueryContext(ctx, fmt.Sprintf(`
+	rows, err := exec.QueryContext(ctx, fmt.Sprintf(`
 		SELECT id, device, owner_wxid, wxid, text, chat_record_id, status, attempt_count, last_error, created_at, updated_at
 		FROM bridge_module_outbox
 		WHERE id IN (%s)
@@ -1369,7 +1351,7 @@ func storedMessageEventKey(event bridge.MessageEvent) string {
 	return event.CanonicalEventKey()
 }
 
-func (s *Store) recordMessageEvent(ctx context.Context, event bridge.MessageEvent) (bridge.MessageEvent, error) {
+func recordMessageEvent(ctx context.Context, exec sqlExecutor, event bridge.MessageEvent) (bridge.MessageEvent, error) {
 	event = event.Normalize()
 	event.EventKey = storedMessageEventKey(event)
 	var provenance any
@@ -1380,7 +1362,7 @@ func (s *Store) recordMessageEvent(ctx context.Context, event bridge.MessageEven
 		}
 		provenance = raw
 	}
-	result, err := s.executor(ctx).ExecContext(ctx, recordMessageEventStatement,
+	result, err := exec.ExecContext(ctx, recordMessageEventStatement,
 		event.EventKey,
 		nullString(event.ID),
 		nullInt64(event.EventID),
@@ -1410,14 +1392,14 @@ func (s *Store) recordMessageEvent(ctx context.Context, event bridge.MessageEven
 	if err != nil {
 		return bridge.MessageEvent{}, err
 	}
-	return s.messageEventByID(ctx, id)
+	return messageEventByID(ctx, exec, id)
 }
 
-func (s *Store) messageEventByID(ctx context.Context, id int64) (bridge.MessageEvent, error) {
-	row := s.executor(ctx).QueryRowContext(ctx, `
+func messageEventByID(ctx context.Context, exec sqlExecutor, id int64) (bridge.MessageEvent, error) {
+	row := exec.QueryRowContext(ctx, `
 		SELECT id, event_key, source_id, event_id, chat_record_id, device, owner_wxid,
 			direction, from_wxid, to_wxid, room_id, sender_wxid, text, message_type,
-			media_kind, media_mime, media_name, media_url, media_size, raw_provider, create_time,source_receipt
+			media_kind, media_mime, media_name, media_url, media_size, raw_provider, create_time,source_receipt,`+eventGenerationSQL+`
 		FROM bridge_message_events
 		WHERE id = ?`, id)
 	return scanMessageEvent(row)

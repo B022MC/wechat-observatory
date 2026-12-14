@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -36,7 +35,7 @@ type Service struct {
 	offlineAfter         time.Duration
 
 	mu               sync.RWMutex
-	nextChatRecordID int64
+	pendingAckEvents sync.Map // Only failed writes on non-transactional adapters.
 
 	outboxNotifyMu sync.Mutex
 	outboxNotify   map[string]map[chan struct{}]struct{}
@@ -105,7 +104,6 @@ func NewService(cfg Config, opts ...Option) *Service {
 		hub:                  NewHub(500),
 		outbox:               NewMemoryOutbox(),
 		outboxNotify:         map[string]map[chan struct{}]struct{}{},
-		nextChatRecordID:     time.Now().Unix() * 1000,
 		instanceID:           firstNonEmpty(cfg.InstanceID, "local"),
 		sessionTTL:           cfg.SessionTTL,
 		pollEvery:            cfg.PollInterval,
@@ -685,59 +683,25 @@ func (s *Service) ackOutbox(ctx context.Context, req ModuleAckRequest, durable b
 	if currentWxID != "" && req.WxID != "" && currentWxID != req.WxID {
 		return nil, fmt.Errorf("module wxid %q is not current device wxid", req.WxID)
 	}
-	items, err := s.outbox.AckReplyActions(ctx, req)
+	var commit AckCommit
+	if store, ok := s.outbox.(AtomicAckOutbox); ok {
+		commit, err = store.AckReplyActionsWithEvents(ctx, req)
+	} else {
+		commit, err = s.ackWithSeparateHistory(ctx, req)
+	}
 	if err != nil {
 		return nil, err
 	}
-	if durable && len(items) == 0 {
-		if reader, ok := s.outbox.(SentReceiptReader); ok {
-			item, found, err := reader.FindSentReceipt(ctx, req.Device, req.WxID, req.Items[0])
-			if err != nil {
-				return nil, err
-			}
-			if found {
-				// The first commit already recorded activity and published the event.
-				return []ModuleOutboxItem{item}, nil
-			}
-		}
-		return items, nil
-	}
-	s.recordModuleActivity(ctx, ackActivity(req))
-	acks := map[int64]ModuleAckItem{}
-	for _, ack := range req.Items {
-		acks[ack.ID] = ack
-	}
-	for _, item := range items {
-		ack := acks[item.ID]
-		if ack.Status != "sent" {
-			continue
-		}
-		recordID := ack.ChatRecordID
-		if recordID <= 0 {
-			recordID = s.nextRecordID()
-		}
-		event := MessageEvent{
-			ID:           strconv.FormatInt(recordID, 10),
-			EventID:      recordID,
-			ChatRecordID: recordID,
-			Device:       item.Device,
-			OwnerWxID:    firstNonEmpty(item.OwnerWxID, s.deviceWxID(ctx, item.Device)),
-			From:         item.OwnerWxID,
-			To:           item.WxID,
-			Text:         item.Text,
-			MessageType:  1,
-			Direction:    DirectionSent,
-			CreateTime:   time.Now().Unix(),
-			RawProvider:  RawProviderModuleAck,
-		}.Normalize()
-		if s.persistence != nil {
-			if stored, err := s.persistence.RecordOutboundEvent(ctx, event); err == nil {
-				event = stored
-			}
-		}
+	for _, event := range commit.Events {
 		s.hub.Publish(event)
 	}
-	return items, nil
+	if len(commit.Items) > 0 || len(commit.Events) > 0 {
+		s.recordModuleActivity(ctx, ackActivity(req))
+	}
+	if durable && commit.Receipt != nil {
+		return []ModuleOutboxItem{*commit.Receipt}, nil
+	}
+	return commit.Items, nil
 }
 
 func (s *Service) recordModuleContacts(ctx context.Context, req ModuleContactSnapshotRequest) (int, error) {
@@ -933,13 +897,6 @@ func (s *Service) setCachedAPIKey(key config.APIKey) {
 		s.cfg.APIKeys = map[string]config.APIKey{}
 	}
 	s.cfg.APIKeys[key.Code] = key
-}
-
-func (s *Service) nextRecordID() int64 {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.nextChatRecordID++
-	return s.nextChatRecordID
 }
 
 type IngestResult struct {

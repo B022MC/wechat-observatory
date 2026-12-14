@@ -47,11 +47,15 @@ func (s *Store) ListAPIKeys(ctx context.Context, limit int) ([]bridge.APIKeyView
 	return out, rows.Err()
 }
 
+// Project only the original authenticated binding epoch. Never return the
+// private source provenance or substitute today's generation on replay.
+const eventGenerationSQL = `IF(JSON_VALID(source_provenance), COALESCE(CAST(JSON_EXTRACT(source_provenance,'$.Epoch') AS SIGNED),0), 0)`
+
 func (s *Store) ListStoredEvents(ctx context.Context, limit int) ([]bridge.StoredEventView, error) {
 	rows, err := s.executor(ctx).QueryContext(ctx, `
 		SELECT id, event_key, source_id, event_id, chat_record_id, device, owner_wxid, direction, from_wxid,
 			to_wxid, room_id, sender_wxid, text, message_type, media_kind,
-			media_mime, media_name, media_url, media_size, raw_provider, create_time, created_at,source_receipt
+			media_mime, media_name, media_url, media_size, raw_provider, create_time, created_at,source_receipt,`+eventGenerationSQL+`
 		FROM bridge_message_events
 		ORDER BY id DESC
 		LIMIT ?`, normalizeLimit(limit))
@@ -80,7 +84,7 @@ func (s *Store) ListLiveEventsAfter(ctx context.Context, afterID int64, device s
 	rows, err := s.executor(ctx).QueryContext(ctx, `
 		SELECT id, event_key, source_id, event_id, chat_record_id, device, owner_wxid,
 			direction, from_wxid, to_wxid, room_id, sender_wxid, text, message_type,
-			media_kind, media_mime, media_name, media_url, media_size, raw_provider, create_time,source_receipt
+			media_kind, media_mime, media_name, media_url, media_size, raw_provider, create_time,source_receipt,`+eventGenerationSQL+`
 		FROM bridge_message_events
 		WHERE `+strings.Join(conditions, " AND ")+`
 		ORDER BY id ASC
@@ -115,6 +119,9 @@ func (s *Store) ListMessages(ctx context.Context, filter bridge.MessageFilter) (
 func listMessagesQuery(filter bridge.MessageFilter) (string, []any) {
 	conditions := []string{"(raw_provider IS NULL OR raw_provider <> ?)"}
 	args := []any{bridge.RawProviderModuleAck}
+	if filter.IncludeQueueACK && strings.TrimSpace(filter.Device) != "" && filter.ChatID == "" && filter.WxID == "" && filter.ChatKind == "" {
+		conditions, args = nil, nil
+	}
 	if device := strings.TrimSpace(filter.Device); device != "" {
 		conditions = append(conditions, "device = ?")
 		args = append(args, device)
@@ -142,7 +149,7 @@ func listMessagesQuery(filter bridge.MessageFilter) (string, []any) {
 	return `
 		SELECT id, event_key, source_id, event_id, chat_record_id, device, owner_wxid, direction, from_wxid,
 			to_wxid, room_id, sender_wxid, text, message_type, media_kind,
-			media_mime, media_name, media_url, media_size, raw_provider, create_time, created_at,source_receipt
+			media_mime, media_name, media_url, media_size, raw_provider, create_time, created_at,source_receipt,` + eventGenerationSQL + `
 		FROM bridge_message_events
 		WHERE ` + strings.Join(conditions, " AND ") + `
 		ORDER BY id ` + order + `
@@ -182,6 +189,7 @@ func scanStoredEventViews(rows *sql.Rows) ([]bridge.StoredEventView, error) {
 			&item.CreateTime,
 			&createdAt,
 			&receipt,
+			&item.AccountGeneration,
 		); err != nil {
 			return nil, err
 		}
@@ -250,6 +258,7 @@ func scanMessageEvent(row rowScanner) (bridge.MessageEvent, error) {
 		&rawProvider,
 		&event.CreateTime,
 		&receipt,
+		&event.AccountGeneration,
 	)
 	if err != nil {
 		return bridge.MessageEvent{}, err
