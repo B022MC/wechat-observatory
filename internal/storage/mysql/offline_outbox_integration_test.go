@@ -64,6 +64,10 @@ func TestOfflineOutboxMySQLIntegration(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	registered := registerStorageFixture(t, ctx, store, offlineDevice, offlineDevice+"_wxid")
+	if _, err := store.db.ExecContext(ctx, `DELETE FROM bridge_module_runtime WHERE device=?`, offlineDevice); err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() {
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cleanupCancel()
@@ -197,6 +201,7 @@ func TestOfflineOutboxMySQLIntegration(t *testing.T) {
 		t.Fatalf("cancelled audit lost attempt count: %+v", state)
 	}
 	lateAck, err := store.AckReplyActions(ctx, bridge.ModuleAckRequest{
+		APIKey: registered.APIKey, AccountSession: registered.AccountSession,
 		Device: offlineDevice,
 		WxID:   offlineDevice + "_wxid",
 		Items: []bridge.ModuleAckItem{{
@@ -225,6 +230,7 @@ func TestOfflineOutboxMySQLIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 	polled, err := store.PollReplyActions(ctx, bridge.ModulePollRequest{
+		APIKey: registered.APIKey, AccountSession: registered.AccountSession,
 		Device: offlineDevice, WxID: offlineDevice + "_wxid", Limit: 10,
 	})
 	if err != nil {
@@ -241,6 +247,7 @@ func TestOfflineOutboxMySQLIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 	polled, err = store.PollReplyActions(ctx, bridge.ModulePollRequest{
+		APIKey: registered.APIKey, AccountSession: registered.AccountSession,
 		Device: offlineDevice, WxID: offlineDevice + "_wxid", Limit: 10,
 	})
 	if err != nil {

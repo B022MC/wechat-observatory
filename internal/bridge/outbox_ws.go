@@ -52,6 +52,10 @@ func (s *HTTPServer) outboxWebSocket(w http.ResponseWriter, r *http.Request) {
 	device = auth.Device
 	session, err := s.service.AcquireOutboxSession(r.Context(), apiKey, device, wxid, accountSession)
 	if err != nil {
+		if _, _, ok := admissionError(err); ok {
+			writeModuleError(w, err, "unauthorized")
+			return
+		}
 		if errors.Is(err, ErrAccountSession) {
 			writeError(w, http.StatusConflict, "account_session_conflict", err.Error())
 			return
@@ -284,6 +288,9 @@ func (s *HTTPServer) readOutboxWS(
 }
 
 func isModuleAuthError(err error) bool {
+	if _, _, ok := admissionError(err); ok {
+		return true
+	}
 	if err == nil {
 		return false
 	}

@@ -1,5 +1,23 @@
 # WeChat Observatory
 
+## 源码版本
+
+| 分支或标签 | Android 模块 | 说明 |
+| --- | --- | --- |
+| `main` · `v20` | `0.1.19-outbox-keepalive-r2`（20） | 已交付的手机端源码基线，含账号隔离、发送记录、息屏取单和保活。配套看台支持账号会话、设备准入及指定设备的回执保护。 |
+| `fix/observatory-receipt-recovery` | v20 | 看台候选：发送确认与历史记录一致提交，支持按队列恢复确认；管理台切换聊天时隔离迟到响应。 |
+| `develop` · `v21-rc1` | `0.1.20-receipt-recovery-rc1`（21） | 包含看台候选，以及多条确认重试、重启后原会话确认和历史消息重试去重。已通过本地测试，尚未真机验收。 |
+
+标签用于定位源码，不代表已部署或已发布安装包。旧版服务端如果不能返回注册会话和代次，新版模块将无法完成注册。升级前请阅读 [账号会话说明](docs/account-session-isolation.md) 和 [部署说明](docs/deployment.md)，使用自己管理的服务地址和凭据。请勿提交运行配置、签名密钥、聊天数据或生产日志。
+
+Android 构建使用 JDK 21、Gradle 8.9、Android SDK 35。在 `android-module` 目录运行：
+
+```powershell
+gradle :app:testDebugUnitTest :app:testReleaseUnitTest :app:lintRelease :app:assembleRelease
+```
+
+生成的 Release APK 默认未签名。保留 `app/src/main/assets/` 的原始字节；覆盖安装前需核对已装包的签名。使用隔离设备验证断网、重启和换班，不重放历史业务消息。
+
 ## 友链
 
 - [LINUX DO 社区](https://linux.do/)
@@ -200,7 +218,6 @@ curl -H "X-Bridge-Password: your-admin-password" http://127.0.0.1:8088/api/api-k
 - Hook、自动化发送和异常行为可能带来账号风控风险。
 - 服务端管理台必须放在可信网络后，并设置强管理密码。
 - API Key 等同于手机模块访问凭证，泄露后应立即停用或删除。
-- 开源发布前请检查 `.env`、部署脚本、日志和截图中是否包含真实 IP、密码、手机号、微信号、wxid 或聊天内容。
 
 更多发布前检查见 [docs/security.md](docs/security.md) 和 [docs/open-source-checklist.md](docs/open-source-checklist.md)。
 

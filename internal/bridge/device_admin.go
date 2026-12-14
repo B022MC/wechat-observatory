@@ -110,7 +110,11 @@ func (s *HTTPServer) switchModuleInstallation(w http.ResponseWriter, r *http.Req
 	case errors.Is(err, ErrInstallationActive):
 		writeError(w, http.StatusConflict, "installation_active", err.Error())
 	default:
-		writeError(w, http.StatusInternalServerError, "switch_failed", err.Error())
+		if _, _, ok := admissionError(err); ok {
+			writeModuleError(w, err, "switch_failed")
+		} else {
+			writeError(w, http.StatusServiceUnavailable, "switch_failed", "switch authority unavailable")
+		}
 	}
 }
 

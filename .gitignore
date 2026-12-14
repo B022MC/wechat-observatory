@@ -33,3 +33,12 @@ __pycache__/
 
 web/admin/test-results/
 web/admin/playwright-report/
+
+# Local Android signing files
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.pk8
+key.properties
+keystore.properties

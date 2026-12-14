@@ -10,6 +10,7 @@ import android.app.Activity;
 import android.app.Application;
 import android.net.Uri;
 import android.os.Build;
+import android.os.PowerManager;
 import android.widget.Toast;
 import android.os.Handler;
 import android.os.Looper;
@@ -54,10 +55,12 @@ import javax.net.ssl.SSLSocketFactory;
 
 import cc.wechat.observatory.config.BridgeConfig;
 import cc.wechat.observatory.gateway.GatewayEndpoint;
+import cc.wechat.observatory.gateway.OutboxReceipts;
 import cc.wechat.observatory.gateway.WebSocketFrame;
 import cc.wechat.observatory.model.MessagePayload;
 import cc.wechat.observatory.util.BridgeLogger;
 import cc.wechat.observatory.wechat.LocalMessageConfirmation;
+import cc.wechat.observatory.wechat.OutboxLoopTelemetry;
 import cc.wechat.observatory.wechat.QueueSubmissionRetrier;
 import cc.wechat.observatory.wechat.OutboxDeliveryPacing;
 import cc.wechat.observatory.wechat.SendResult;
@@ -118,6 +121,29 @@ public final class HookEntry implements IXposedHookLoadPackage {
     private static volatile long LAST_OUTBOX_PROGRESS_AT = System.currentTimeMillis();
     private static final long OUTBOX_QUIET_REPORT_MS = 60000L;
     private static final long OUTBOX_STALL_REPORT_MS = 300000L;
+    /** A failed outbox cycle retries in about a second instead of the idle floor. */
+    private static final long OUTBOX_FAILURE_RETRY_MIN_MS = 1000L;
+    private static final long OUTBOX_FAILURE_RETRY_MAX_MS = 5000L;
+    /**
+     * One pickup summary per window. Phones share a NAT address and the server
+     * accepts 30 diagnostic posts per IP per minute, so 20 duty phones at a
+     * 3-minute window stay well under the limit.
+     */
+    private static final long OUTBOX_TELEMETRY_WINDOW_MS = 180000L;
+    /** A single pick-up slower than this is reported immediately, not at window end. */
+    private static final long OUTBOX_SLOW_FETCH_MS = 5000L;
+    /**
+     * Held while the screen is off so the scheduler keeps running the outbox
+     * loop. A frozen process does not sleep and does not poll; the lock is the
+     * only lever a module running inside WeChat can pull on its own.
+     *
+     * <p>Every acquire carries a timeout and is renewed by the next round, so a
+     * stuck thread cannot pin the CPU forever.
+     */
+    private static final long OUTBOX_WAKE_LOCK_TIMEOUT_MS = 10L * 60L * 1000L;
+    private static final long OUTBOX_WAKE_LOCK_ERROR_INTERVAL_MS = 5L * 60L * 1000L;
+    private static volatile PowerManager.WakeLock OUTBOX_WAKE_LOCK;
+    private static volatile long LAST_OUTBOX_WAKE_LOCK_ERROR_AT;
     private static final AtomicBoolean OUTBOX_WATCHDOG_STARTED = new AtomicBoolean(false);
     private static final DeviceRole ROLE = new DeviceRole();
     private static final ScreenAwarePacing SCREEN_PACING = new ScreenAwarePacing();
@@ -489,7 +515,7 @@ public final class HookEntry implements IXposedHookLoadPackage {
                 log("worker failed: " + t);
                 reportDiagnostic(config, stage, String.valueOf(t));
             }
-            if (!sleepPaced(Math.max(1000L, config.pollIntervalMs))) {
+            if (!sleepPaced(Math.max(1000L, config.pollIntervalMs), config.screenOffMinDelayMs)) {
                 return;
             }
         }
@@ -511,20 +537,39 @@ public final class HookEntry implements IXposedHookLoadPackage {
     }
 
     private static void runOutboxWorker(ClassLoader classLoader) {
+        OutboxLoopTelemetry telemetry = new OutboxLoopTelemetry(OUTBOX_TELEMETRY_WINDOW_MS);
+        int consecutiveFailures = 0;
+        long lastSleepMs = 0L;
         while (true) {
+            long roundAt = System.currentTimeMillis();
             BridgeConfig config = BridgeConfig.load(bridgeContext());
             noteOutboxStage("loop");
+            updateOutboxWakeLock(SCREEN_PACING.isScreenOn(),
+                    config.enabled && !isBlank(config.baseUrl) && !isBlank(config.apiKey));
             boolean completedOutboxItem = false;
+            boolean failed = false;
+            long fetchMs = 0L;
+            long registerMs = 0L;
+            int taskCount = 0;
             try {
                 if (config.enabled && !isBlank(config.baseUrl) && !isBlank(config.apiKey)) {
                     if (!bindRuntimeIdentity(config)) {
-                        if (!sleepOnce(Math.max(3000L, config.pollIntervalMs))) {
+                        telemetry.round(roundAt, 0L, 0, true, lastSleepMs, 0L);
+                        reportLoopTelemetry(telemetry, config, consecutiveFailures);
+                        lastSleepMs = Math.max(3000L, config.pollIntervalMs);
+                        if (!sleepOnce(lastSleepMs)) {
                             return;
                         }
                         continue;
                     }
-                    if (!ensureRegistered(config)) {
-                        if (!sleepOnce(Math.max(3000L, config.pollIntervalMs))) {
+                    long registerStarted = System.currentTimeMillis();
+                    boolean registered = ensureRegistered(config);
+                    registerMs = System.currentTimeMillis() - registerStarted;
+                    if (!registered) {
+                        telemetry.round(roundAt, 0L, 0, true, lastSleepMs, registerMs);
+                        reportLoopTelemetry(telemetry, config, consecutiveFailures);
+                        lastSleepMs = Math.max(3000L, config.pollIntervalMs);
+                        if (!sleepOnce(lastSleepMs)) {
                             return;
                         }
                         continue;
@@ -535,22 +580,127 @@ public final class HookEntry implements IXposedHookLoadPackage {
                     } else if (!config.outboxWebSocketEnabled) {
                         // A completed ACK releases the next queued item immediately.
                         noteOutboxStage("poll");
+                        long fetchStarted = System.currentTimeMillis();
                         completedOutboxItem = pollOutbox(config, classLoader);
+                        fetchMs = System.currentTimeMillis() - fetchStarted;
                         noteOutboxStage("idle");
                     } else if (!runOutboxWebSocket(config, classLoader)) {
                         noteOutboxStage("poll");
+                        long fetchStarted = System.currentTimeMillis();
                         completedOutboxItem = pollOutbox(config, classLoader);
+                        fetchMs = System.currentTimeMillis() - fetchStarted;
                         noteOutboxStage("idle");
+                    }
+                    if (completedOutboxItem) {
+                        taskCount = 1;
                     }
                 }
             } catch (Throwable t) {
-                log("outbox worker failed: " + t);
+                failed = true;
+                consecutiveFailures++;
+                log("outbox worker failed (" + consecutiveFailures + " in a row): " + t);
                 reportDiagnostic(config, "outbox-worker", String.valueOf(t));
             }
+            telemetry.round(roundAt, fetchMs, taskCount, failed, lastSleepMs, registerMs);
+            if (fetchMs >= OUTBOX_SLOW_FETCH_MS) {
+                reportDiagnostic(config, "outbox-slow", "fetch_ms=" + fetchMs
+                        + " screen=" + (SCREEN_PACING.isScreenOn() ? "on" : "off")
+                        + " ws=" + (config.outboxWebSocketEnabled ? 1 : 0)
+                        + " floor_ms=" + config.screenOffMinDelayMs
+                        + " streak=" + consecutiveFailures);
+            }
+            reportLoopTelemetry(telemetry, config, consecutiveFailures);
+            if (failed) {
+                // A broken poll must retry in about a second. The screen-off floor
+                // exists to keep an idle radio quiet, not to stretch an error into
+                // the same 15 s gap that an idle phone already has.
+                long retry = Math.min(OUTBOX_FAILURE_RETRY_MAX_MS,
+                        OUTBOX_FAILURE_RETRY_MIN_MS * consecutiveFailures);
+                lastSleepMs = retry;
+                if (!sleepOnce(retry)) {
+                    return;
+                }
+                continue;
+            }
+            consecutiveFailures = 0;
             long delay = OutboxDeliveryPacing.nextDelayMs(completedOutboxItem, config.pollIntervalMs);
-            if (delay > 0 && !sleepPaced(delay)) {
+            lastSleepMs = delay;
+            if (delay > 0 && !sleepPaced(delay, config.screenOffMinDelayMs)) {
                 return;
             }
+        }
+    }
+
+    /**
+     * Uploads one pickup summary per window so a phone without adb still
+     * explains where its latency came from. The trailing {@code window=} token
+     * keeps consecutive summaries distinct for the reporter's repeat window.
+     */
+    private static void reportLoopTelemetry(OutboxLoopTelemetry telemetry, BridgeConfig config, int consecutiveFailures) {
+        long now = System.currentTimeMillis();
+        if (!telemetry.due(now)) {
+            return;
+        }
+        String summary = telemetry.summary(
+                SCREEN_PACING.isScreenOn(),
+                config.outboxWebSocketEnabled,
+                isOutboxWakeLockHeld(),
+                config.pollIntervalMs,
+                config.screenOffMinDelayMs,
+                consecutiveFailures);
+        reportDiagnostic(config, "outbox-loop", summary + " window=" + (now / 1000L));
+        telemetry.reset(now);
+    }
+
+    /**
+     * Holds a partial wake lock while the screen is off and delivery is enabled,
+     * and releases it when the phone is in use or the module is switched off, so
+     * a duty phone keeps polling through screen-off sleep without holding a lock
+     * during the hours a human is operating it.
+     */
+    private static void updateOutboxWakeLock(boolean screenOn, boolean deliveryEnabled) {
+        try {
+            Context context = bridgeContext();
+            if (context == null) {
+                return;
+            }
+            PowerManager power = (PowerManager) context.getSystemService(Context.POWER_SERVICE);
+            if (power == null) {
+                return;
+            }
+            boolean hold = deliveryEnabled && !screenOn;
+            synchronized (HookEntry.class) {
+                if (OUTBOX_WAKE_LOCK == null) {
+                    OUTBOX_WAKE_LOCK = power.newWakeLock(
+                            PowerManager.PARTIAL_WAKE_LOCK, "wechat-observatory:outbox");
+                    OUTBOX_WAKE_LOCK.setReferenceCounted(false);
+                }
+                if (hold && !OUTBOX_WAKE_LOCK.isHeld()) {
+                    // Timeout-bounded: the next round renews it, a stuck thread
+                    // lets it lapse instead of pinning the CPU indefinitely.
+                    OUTBOX_WAKE_LOCK.acquire(OUTBOX_WAKE_LOCK_TIMEOUT_MS);
+                    log("outbox wake lock held (screen off, renewed every round)");
+                } else if (!hold && OUTBOX_WAKE_LOCK.isHeld()) {
+                    OUTBOX_WAKE_LOCK.release();
+                    log("outbox wake lock released (screen on or delivery disabled)");
+                }
+            }
+        } catch (Throwable t) {
+            // A refused wake lock must not stop delivery; log at most every 5 min.
+            long now = System.currentTimeMillis();
+            if (now - LAST_OUTBOX_WAKE_LOCK_ERROR_AT >= OUTBOX_WAKE_LOCK_ERROR_INTERVAL_MS) {
+                LAST_OUTBOX_WAKE_LOCK_ERROR_AT = now;
+                log("outbox wake lock unavailable: " + shortError(t));
+            }
+        }
+    }
+
+    private static boolean isOutboxWakeLockHeld() {
+        try {
+            PowerManager.WakeLock lock = OUTBOX_WAKE_LOCK;
+            return lock != null && lock.isHeld();
+        } catch (Throwable ignored) {
+            return false;
         }
     }
 
@@ -568,11 +718,11 @@ public final class HookEntry implements IXposedHookLoadPackage {
      * Sleeps one paced delay, served in slices so a screen-on transition shortens
      * the wait instead of being noticed only after the whole idle delay.
      */
-    private static boolean sleepPaced(long baseDelayMs) {
+    private static boolean sleepPaced(long baseDelayMs, long screenOffMinDelayMs) {
         if (SCREEN_PACING.consumeWakeRequest()) {
             return true;
         }
-        long remaining = SCREEN_PACING.paceDelay(baseDelayMs);
+        long remaining = SCREEN_PACING.paceDelay(baseDelayMs, screenOffMinDelayMs);
         while (remaining > 0L) {
             long slice = ScreenAwarePacing.nextSlice(remaining);
             if (slice <= 0L) {
@@ -2310,11 +2460,12 @@ public final class HookEntry implements IXposedHookLoadPackage {
     }
 
     private static boolean pollOutbox(BridgeConfig config, ClassLoader classLoader) throws Exception {
+        AccountSession session = config.runtimeAccount.session;
         String body = "{"
                 + "\"api_key\":\"" + json(config.apiKey) + "\","
                 + "\"device\":\"" + json(config.device) + "\","
                 + "\"wxid\":\"" + json(config.selfWxid) + "\","
-                + "\"account_session\":\"" + json(config.runtimeAccount.session.id) + "\","
+                + "\"account_session\":\"" + json(session.id) + "\","
                 + "\"limit\":" + config.pollLimit
                 + "}";
         long started = System.currentTimeMillis();
@@ -2322,42 +2473,67 @@ public final class HookEntry implements IXposedHookLoadPackage {
         logSlowOutboxStage("poll", 0, started);
         JSONObject root = new JSONObject(response);
         JSONArray items = root.optJSONArray("items");
-        if (items == null || items.length() == 0) {
+        if (!root.optBoolean("ok") || !root.has("items") || (items == null && !root.isNull("items"))) {
             return false;
         }
+        OutboxReceipts receipts = openOutboxReceipts(config, session);
+        if (items == null || items.length() == 0) {
+            return retryOutboxReceipt(config, session, receipts);
+        }
 
-        JSONArray ackItems = handleOutboxItems(items, classLoader, config);
+        JSONArray ackItems = handleOutboxItems(items, classLoader, config, session, receipts);
         if (ackItems.length() == 0) {
             return false;
+        }
+        return postOutboxAck(config, session, receipts, ackItems);
+    }
+
+    private static boolean retryOutboxReceipt(BridgeConfig config, AccountSession session, OutboxReceipts receipts) throws Exception {
+        OutboxReceipts.ExactReceipt retry = receipts.takeRetry();
+        if (retry == null) return false;
+        JSONObject ack = new JSONObject();
+        ack.put("id", retry.taskId);
+        ack.put("status", "sent");
+        ack.put("chat_record_id", retry.recordId);
+        return postOutboxAck(config, session, receipts, new JSONArray().put(ack));
+    }
+
+    private static boolean postOutboxAck(BridgeConfig config, AccountSession session, OutboxReceipts receipts,
+                                         JSONArray ackItems) throws Exception {
+        if (CURRENT_ACCOUNT != config.runtimeAccount || config.runtimeAccount.session != session) {
+            throw new IllegalStateException("Outbox ACK session changed");
         }
         JSONObject ackBody = new JSONObject();
         ackBody.put("api_key", config.apiKey);
         ackBody.put("device", config.device);
         ackBody.put("wxid", config.selfWxid);
-        ackBody.put("account_session", config.runtimeAccount.session.id);
+        ackBody.put("account_session", session.id);
         ackBody.put("items", ackItems);
-        started = System.currentTimeMillis();
+        long started = System.currentTimeMillis();
         String ackResponse = postJson(config, "/module/outbox/ack", ackBody.toString());
         logSlowOutboxStage("ack", ackItems.getJSONObject(0).optLong("id", 0), started);
-        return ackConfirmed(ackResponse);
+        return confirmOutboxReceipts(new JSONObject(ackResponse), config, receipts);
     }
 
-    private static boolean ackConfirmed(String response) {
-        try {
-            JSONArray items = new JSONObject(response).optJSONArray("items");
-            if (items == null) {
-                return false;
-            }
-            for (int i = 0; i < items.length(); i++) {
-                String status = items.getJSONObject(i).optString("status", "");
-                if ("sent".equals(status) || "failed".equals(status)) {
-                    return true;
-                }
-            }
-        } catch (Throwable ignored) {
-            // A malformed or empty ACK response must retain normal pacing.
+    private static OutboxReceipts openOutboxReceipts(BridgeConfig config, AccountSession session) {
+        if (CURRENT_ACCOUNT != config.runtimeAccount || config.runtimeAccount.session != session) {
+            throw new IllegalStateException("Outbox receipt session changed");
         }
-        return false;
+        return OutboxReceipts.open(bridgeContext(), session, config.baseUrl, config.device, config.selfWxid);
+    }
+
+    private static boolean confirmOutboxReceipts(JSONObject response, BridgeConfig config, OutboxReceipts receipts) {
+        JSONArray items = response.optJSONArray("items");
+        if (!response.optBoolean("ok") || items == null) return false;
+        boolean confirmed = false;
+        for (int i = 0; i < items.length(); i++) {
+            JSONObject row = items.optJSONObject(i);
+            if (row != null && config.device.equals(row.optString("device"))
+                    && config.selfWxid.equals(row.optString("owner_wxid"))) {
+                confirmed |= receipts.confirmed(row.optLong("id"), row.optString("status"), row.optLong("chat_record_id"));
+            }
+        }
+        return confirmed;
     }
 
     private static void logSlowOutboxStage(String stage, long id, long started) {
@@ -2376,11 +2552,14 @@ public final class HookEntry implements IXposedHookLoadPackage {
             websocketLoop(config, classLoader);
         } catch (Throwable t) {
             logWebSocketFailure("outbox websocket unavailable: " + shortError(t));
+            reportDiagnostic(config, "outbox-ws", shortError(t));
         }
         return false;
     }
 
     private static void websocketLoop(BridgeConfig config, ClassLoader classLoader) throws Exception {
+        AccountSession session = config.runtimeAccount.session;
+        OutboxReceipts receipts = null;
         GatewayEndpoint endpoint = GatewayEndpoint.parse(config.baseUrl);
         String host = endpoint.host();
         String hostHeader = endpoint.hostHeader();
@@ -2388,7 +2567,7 @@ public final class HookEntry implements IXposedHookLoadPackage {
                 + "?api_key=" + urlEncode(config.apiKey)
                 + "&device=" + urlEncode(config.device)
                 + "&wxid=" + urlEncode(config.selfWxid)
-                + "&account_session=" + urlEncode(config.runtimeAccount.session.id);
+                + "&account_session=" + urlEncode(session.id);
         byte[] nonce = new byte[16];
         new SecureRandom().nextBytes(nonce);
         String key = Base64.encodeToString(nonce, Base64.NO_WRAP);
@@ -2411,7 +2590,7 @@ public final class HookEntry implements IXposedHookLoadPackage {
             writeWebSocketText(output, "{\"type\":\"poll\"}");
 
             while (true) {
-                if (configChanged(config)) {
+                if (config.runtimeAccount.session != session || configChanged(config)) {
                     log("outbox websocket config or WeChat identity changed; reconnect");
                     return;
                 }
@@ -2432,7 +2611,10 @@ public final class HookEntry implements IXposedHookLoadPackage {
                 JSONObject root = new JSONObject(new String(frame.payload, StandardCharsets.UTF_8));
                 String type = root.optString("type", "");
                 if ("outbox".equals(type)) {
-                    JSONArray ackItems = handleOutboxItems(root.optJSONArray("items"), classLoader, config);
+                    JSONArray items = root.optJSONArray("items");
+                    if (items == null || items.length() == 0) continue;
+                    if (receipts == null) receipts = openOutboxReceipts(config, session);
+                    JSONArray ackItems = handleOutboxItems(items, classLoader, config, session, receipts);
                     if (ackItems.length() > 0) {
                         JSONObject ackBody = new JSONObject();
                         ackBody.put("type", "ack");
@@ -2440,13 +2622,17 @@ public final class HookEntry implements IXposedHookLoadPackage {
                         ack.put("api_key", config.apiKey);
                         ack.put("device", config.device);
                         ack.put("wxid", config.selfWxid);
-                        ack.put("account_session", config.runtimeAccount.session.id);
+                        ack.put("account_session", session.id);
                         ack.put("items", ackItems);
                         ackBody.put("ack", ack);
                         writeWebSocketText(output, ackBody.toString());
                     }
-                } else if ("ready".equals(type)) {
+                } else if ("ack".equals(type) && receipts != null) {
+                    confirmOutboxReceipts(root, config, receipts);
+                } else if ("ready".equals(type) && root.optBoolean("ok")) {
                     log("outbox websocket ready");
+                    receipts = openOutboxReceipts(config, session);
+                    retryOutboxReceipt(config, session, receipts);
                 } else if ("error".equals(type)) {
                     String error = root.optString("error", "");
                     log("outbox websocket server error: " + error);
@@ -2470,7 +2656,8 @@ public final class HookEntry implements IXposedHookLoadPackage {
         return !isCurrentAccount(config.runtimeAccount);
     }
 
-    private static JSONArray handleOutboxItems(JSONArray items, ClassLoader classLoader, BridgeConfig config) throws Exception {
+    private static JSONArray handleOutboxItems(JSONArray items, ClassLoader classLoader, BridgeConfig config,
+                                               AccountSession session, OutboxReceipts receipts) throws Exception {
         JSONArray ackItems = new JSONArray();
         if (items == null) {
             return ackItems;
@@ -2485,11 +2672,11 @@ public final class HookEntry implements IXposedHookLoadPackage {
             }
             if (!config.selfWxid.equals(item.optString("owner_wxid", ""))
                     || !config.device.equals(item.optString("device", ""))
-                    || !isCurrentAccount(config.runtimeAccount)) {
+                    || config.runtimeAccount.session != session || !isCurrentAccount(config.runtimeAccount)) {
                 throw new IllegalStateException("Outbox account scope changed");
             }
             long started = System.currentTimeMillis();
-            SendResult result = sendText(classLoader, wxid, text, config.runtimeAccount);
+            SendResult result = receipts.deliver(id, () -> sendText(classLoader, wxid, text, config.runtimeAccount));
             logSlowOutboxStage("send", id, started);
             JSONObject ack = new JSONObject();
             ack.put("id", id);

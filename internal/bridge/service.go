@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -14,13 +13,15 @@ import (
 )
 
 type Service struct {
-	accountMu      sync.Mutex
-	accountCurrent map[string]AccountBinding
-	accountHistory map[string]AccountBinding
+	accountMu       sync.Mutex
+	accountCurrent  map[string]AccountBinding
+	accountHistory  map[string]AccountBinding
+	accountActivity map[string]admissionMemoryActivity
+	admissionMemory map[string]AdmissionState
+	recoveryEvents  map[string]MessageEvent
 	// In-memory installation tracking; MySQL deployments use AccountSessionStore.
 	accountInstallations map[string]*InstallationRecord
 	accountInstallSeq    int64
-	accountSwitch        map[string]AccountSwitchRequest
 	takeoverAfter        time.Duration
 	clock                func() time.Time
 	cfg                  Config
@@ -34,7 +35,7 @@ type Service struct {
 	offlineAfter         time.Duration
 
 	mu               sync.RWMutex
-	nextChatRecordID int64
+	pendingAckEvents sync.Map // Only failed writes on non-transactional adapters.
 
 	outboxNotifyMu sync.Mutex
 	outboxNotify   map[string]map[chan struct{}]struct{}
@@ -80,9 +81,14 @@ type Config struct {
 	OfflineAfter           time.Duration
 	TakeoverAfter          time.Duration
 	EventIdentityV2Devices map[string]struct{}
+	DurableAckDevices      map[string]struct{}
 	// DisableForegroundTakeover keeps the current phone when another phone only
 	// opens WeChat. Admin switches and stale-phone takeover still apply.
 	DisableForegroundTakeover bool
+	// TrustActiveKeys auto-approves the exact installation+WeChat identity that
+	// proves possession of an enabled, correctly bound device Key. Explicit
+	// revocation remains terminal; session/epoch/scope checks are unchanged.
+	TrustActiveKeys bool
 }
 
 func NewService(cfg Config, opts ...Option) *Service {
@@ -90,13 +96,14 @@ func NewService(cfg Config, opts ...Option) *Service {
 		cfg:                  cfg,
 		accountCurrent:       map[string]AccountBinding{},
 		accountHistory:       map[string]AccountBinding{},
+		accountActivity:      map[string]admissionMemoryActivity{},
+		admissionMemory:      map[string]AdmissionState{},
+		recoveryEvents:       map[string]MessageEvent{},
 		accountInstallations: map[string]*InstallationRecord{},
-		accountSwitch:        map[string]AccountSwitchRequest{},
 		takeoverAfter:        cfg.TakeoverAfter,
 		hub:                  NewHub(500),
 		outbox:               NewMemoryOutbox(),
 		outboxNotify:         map[string]map[chan struct{}]struct{}{},
-		nextChatRecordID:     time.Now().Unix() * 1000,
 		instanceID:           firstNonEmpty(cfg.InstanceID, "local"),
 		sessionTTL:           cfg.SessionTTL,
 		pollEvery:            cfg.PollInterval,
@@ -474,7 +481,7 @@ func (s *Service) ingest(ctx context.Context, event MessageEvent) (*IngestResult
 	if s.persistence != nil {
 		stored, err := s.persistence.RecordInboundEvent(ctx, event)
 		if err != nil {
-			if IsCanonicalEventKeyV2(event.EventKey) {
+			if IsCanonicalEventKeyV2(event.EventKey) || (event.SourceProvenance != nil && event.SourceProvenance.Kind != "") {
 				return nil, &IngestPersistenceError{Err: err}
 			}
 			// Preserve the established legacy contract outside the canary: expose
@@ -482,6 +489,12 @@ func (s *Service) ingest(ctx context.Context, event MessageEvent) (*IngestResult
 			result.PersistenceError = err.Error()
 		} else {
 			event = stored
+		}
+	} else {
+		if original, found := s.recoveryEvents[event.EventKey]; found {
+			event = original
+		} else {
+			s.recoveryEvents[event.EventKey] = event
 		}
 	}
 	s.hub.Publish(event)
@@ -590,6 +603,10 @@ func (s *Service) acquireOutboxSession(ctx context.Context, apiKey, requestedDev
 		Token:     generateSessionToken(),
 		TTL:       s.sessionTTL,
 	}
+	lease.Binding, _, err = s.currentBinding(ctx, device)
+	if err != nil {
+		return ModuleSessionLease{}, err
+	}
 	if leaser, ok := s.persistence.(ModuleSessionLeaser); ok {
 		claimed, err := leaser.ClaimModuleSession(ctx, lease)
 		if err != nil {
@@ -602,11 +619,45 @@ func (s *Service) acquireOutboxSession(ctx context.Context, apiKey, requestedDev
 	return lease, nil
 }
 
-func (s *Service) RenewOutboxSession(ctx context.Context, lease ModuleSessionLease) (bool, error) {
-	if leaser, ok := s.persistence.(ModuleSessionLeaser); ok {
-		return leaser.RenewModuleSession(ctx, lease)
+func (s *Service) RenewOutboxSession(ctx context.Context, lease ModuleSessionLease) (active bool, err error) {
+	err = s.withAccountLock(ctx, lease.Device, func(ctx context.Context) error {
+		if err := s.checkLeaseBinding(ctx, lease); err != nil {
+			return err
+		}
+		if leaser, ok := s.persistence.(ModuleSessionLeaser); ok {
+			var e error
+			active, e = leaser.RenewModuleSession(ctx, lease)
+			return e
+		}
+		active = true
+		return nil
+	})
+	return
+}
+
+func (s *Service) checkLeaseBinding(ctx context.Context, lease ModuleSessionLease) error {
+	b, found, err := s.currentBinding(ctx, lease.Device)
+	if err != nil {
+		return err
 	}
-	return true, nil
+	p, err := s.admission(ctx, lease.Device)
+	if err != nil {
+		return err
+	}
+	if err := p.CheckBinding(b); err != nil {
+		return err
+	}
+	if !found || !b.SameSession(lease.Binding) || b.Epoch != lease.Binding.Epoch {
+		return ErrAccountSession
+	}
+	key, found, err := s.lookupAPIKeyByCredentialRef(ctx, b.CredentialID)
+	if err != nil {
+		return err
+	}
+	if !found || key.Disabled || key.AuthVersion != b.AuthVersion || apiKeyDeviceName(key) != b.Device {
+		return ErrAccountSession
+	}
+	return nil
 }
 
 func (s *Service) ReleaseOutboxSession(ctx context.Context, lease ModuleSessionLease) {
@@ -615,7 +666,7 @@ func (s *Service) ReleaseOutboxSession(ctx context.Context, lease ModuleSessionL
 	}
 }
 
-func (s *Service) ackOutbox(ctx context.Context, req ModuleAckRequest) ([]ModuleOutboxItem, error) {
+func (s *Service) ackOutbox(ctx context.Context, req ModuleAckRequest, durable bool) ([]ModuleOutboxItem, error) {
 	req, err := req.Validate(s.cfg.DefaultDevice)
 	if err != nil {
 		return nil, err
@@ -632,46 +683,25 @@ func (s *Service) ackOutbox(ctx context.Context, req ModuleAckRequest) ([]Module
 	if currentWxID != "" && req.WxID != "" && currentWxID != req.WxID {
 		return nil, fmt.Errorf("module wxid %q is not current device wxid", req.WxID)
 	}
-	items, err := s.outbox.AckReplyActions(ctx, req)
+	var commit AckCommit
+	if store, ok := s.outbox.(AtomicAckOutbox); ok {
+		commit, err = store.AckReplyActionsWithEvents(ctx, req)
+	} else {
+		commit, err = s.ackWithSeparateHistory(ctx, req)
+	}
 	if err != nil {
 		return nil, err
 	}
-	s.recordModuleActivity(ctx, ackActivity(req))
-	acks := map[int64]ModuleAckItem{}
-	for _, ack := range req.Items {
-		acks[ack.ID] = ack
-	}
-	for _, item := range items {
-		ack := acks[item.ID]
-		if ack.Status != "sent" {
-			continue
-		}
-		recordID := ack.ChatRecordID
-		if recordID <= 0 {
-			recordID = s.nextRecordID()
-		}
-		event := MessageEvent{
-			ID:           strconv.FormatInt(recordID, 10),
-			EventID:      recordID,
-			ChatRecordID: recordID,
-			Device:       item.Device,
-			OwnerWxID:    firstNonEmpty(item.OwnerWxID, s.deviceWxID(ctx, item.Device)),
-			From:         item.OwnerWxID,
-			To:           item.WxID,
-			Text:         item.Text,
-			MessageType:  1,
-			Direction:    DirectionSent,
-			CreateTime:   time.Now().Unix(),
-			RawProvider:  RawProviderModuleAck,
-		}.Normalize()
-		if s.persistence != nil {
-			if stored, err := s.persistence.RecordOutboundEvent(ctx, event); err == nil {
-				event = stored
-			}
-		}
+	for _, event := range commit.Events {
 		s.hub.Publish(event)
 	}
-	return items, nil
+	if len(commit.Items) > 0 || len(commit.Events) > 0 {
+		s.recordModuleActivity(ctx, ackActivity(req))
+	}
+	if durable && commit.Receipt != nil {
+		return []ModuleOutboxItem{*commit.Receipt}, nil
+	}
+	return commit.Items, nil
 }
 
 func (s *Service) recordModuleContacts(ctx context.Context, req ModuleContactSnapshotRequest) (int, error) {
@@ -702,6 +732,9 @@ func (s *Service) recordModuleContacts(ctx context.Context, req ModuleContactSna
 
 func (s *Service) recordModuleActivity(ctx context.Context, activity ModuleActivity) {
 	if s.persistence == nil {
+		if current, found := s.accountCurrent[activity.Device]; found && (activity.Kind == "poll" || activity.Kind == "ack") {
+			s.recordMemoryAdmissionActivity(current)
+		}
 		return
 	}
 	recorder, ok := s.persistence.(ModuleActivityRecorder)
@@ -805,7 +838,11 @@ func (s *Service) authorizeModuleAPIKey(ctx context.Context, apiKey string) (mod
 
 func (s *Service) lookupAPIKey(ctx context.Context, code string) (config.APIKey, bool, error) {
 	if reader, ok := s.persistence.(ModuleConfigReader); ok {
-		return reader.LookupAPIKey(ctx, code)
+		key, found, err := reader.LookupAPIKey(ctx, code)
+		if err != nil {
+			return key, false, ErrAdmissionUnavailable
+		}
+		return key, found, nil
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -816,7 +853,11 @@ func (s *Service) lookupAPIKey(ctx context.Context, code string) (config.APIKey,
 func (s *Service) lookupAPIKeyByCredentialRef(ctx context.Context, credentialRef string) (config.APIKey, bool, error) {
 	credentialRef = strings.TrimSpace(credentialRef)
 	if reader, ok := s.persistence.(APIKeyCredentialReader); ok {
-		return reader.LookupAPIKeyByCredentialRef(ctx, credentialRef)
+		key, found, err := reader.LookupAPIKeyByCredentialRef(ctx, credentialRef)
+		if err != nil {
+			return key, false, ErrAdmissionUnavailable
+		}
+		return key, found, nil
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -830,7 +871,11 @@ func (s *Service) lookupAPIKeyByCredentialRef(ctx context.Context, credentialRef
 
 func (s *Service) lookupDevice(ctx context.Context, name string) (config.Device, bool, error) {
 	if reader, ok := s.persistence.(ModuleConfigReader); ok {
-		return reader.LookupDevice(ctx, name)
+		device, found, err := reader.LookupDevice(ctx, name)
+		if err != nil {
+			return device, false, ErrAdmissionUnavailable
+		}
+		return device, found, nil
 	}
 	device, ok := s.Device(name)
 	return device, ok, nil
@@ -852,13 +897,6 @@ func (s *Service) setCachedAPIKey(key config.APIKey) {
 		s.cfg.APIKeys = map[string]config.APIKey{}
 	}
 	s.cfg.APIKeys[key.Code] = key
-}
-
-func (s *Service) nextRecordID() int64 {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.nextChatRecordID++
-	return s.nextChatRecordID
 }
 
 type IngestResult struct {

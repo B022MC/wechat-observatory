@@ -16,9 +16,11 @@ func accountRegistration(owner string, generation int64) ModuleRegistrationReque
 }
 
 func TestAccountSessionSwitchAndHistoricalMessage(t *testing.T) {
-	s := newTestService("")
+	s := newEmptyAdmissionService()
 	a := accountRegistration("wxid_self", 1)
 	b := accountRegistration("wxid_other", 2)
+	authorizeFixture(t, s, a)
+	authorizeFixture(t, s, b)
 	register := func(req ModuleRegistrationRequest) {
 		t.Helper()
 		got, err := s.RegisterModule(t.Context(), req)
@@ -55,7 +57,7 @@ func TestAccountSessionSwitchAndHistoricalMessage(t *testing.T) {
 		t.Fatalf("wrong session: %v", err)
 	}
 	register(accountRegistration(a.WxID, 3))
-	for _, old := range []ModuleRegistrationRequest{a, b, {APIKey: testAPIKey, WxID: a.WxID}} {
+	for _, old := range []ModuleRegistrationRequest{a, b} {
 		if _, err := s.RegisterModule(t.Context(), old); !errors.Is(err, ErrAccountSession) {
 			t.Fatalf("old registration accepted: %v", err)
 		}
@@ -66,10 +68,11 @@ func TestAccountSessionSwitchAndHistoricalMessage(t *testing.T) {
 	}
 	other := accountRegistration(a.WxID, 4)
 	other.InstanceID = "installation-00002"
+	authorizeFixture(t, s, other)
 	if _, err := s.RegisterModule(t.Context(), other); !errors.Is(err, ErrDeviceStandby) {
 		t.Fatalf("second installation should stand by: %v", err)
 	}
-	for _, session := range []string{a.AccountSession, b.AccountSession, ""} {
+	for _, session := range []string{a.AccountSession, b.AccountSession} {
 		if _, err := s.PollOutbox(t.Context(), ModulePollRequest{APIKey: testAPIKey, WxID: a.WxID, AccountSession: session}); !errors.Is(err, ErrAccountSession) {
 			t.Fatalf("old poll: %v", err)
 		}
@@ -83,8 +86,10 @@ func TestAccountSessionSwitchAndHistoricalMessage(t *testing.T) {
 }
 
 func TestAccountSwitchCancelsPendingAndLeasedAndRejectsStaleSend(t *testing.T) {
-	s := newTestService("")
+	s := newEmptyAdmissionService()
 	a := accountRegistration("wxid_self", 1)
+	authorizeFixture(t, s, a)
+	authorizeFixture(t, s, accountRegistration("wxid_other", 2))
 	if _, err := s.RegisterModule(t.Context(), a); err != nil {
 		t.Fatal(err)
 	}
@@ -120,8 +125,9 @@ func TestAccountSwitchCancelsPendingAndLeasedAndRejectsStaleSend(t *testing.T) {
 }
 
 func TestAccountSessionCredentialRevocation(t *testing.T) {
-	s := newTestService("")
+	s := newEmptyAdmissionService()
 	a := accountRegistration("wxid_self", 1)
+	authorizeFixture(t, s, a)
 	if _, err := s.RegisterModule(t.Context(), a); err != nil {
 		t.Fatal(err)
 	}
@@ -134,8 +140,9 @@ func TestAccountSessionCredentialRevocation(t *testing.T) {
 }
 
 func TestAccountSessionHTTPConflict(t *testing.T) {
-	s := newTestService("")
+	s := newEmptyAdmissionService()
 	a := accountRegistration("wxid_self", 1)
+	authorizeFixture(t, s, a)
 	if _, err := s.RegisterModule(t.Context(), a); err != nil {
 		t.Fatal(err)
 	}
@@ -143,7 +150,7 @@ func TestAccountSessionHTTPConflict(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/module/outbox/poll", strings.NewReader(`{"api_key":"wechat-a-key","wxid":"wxid_self"}`))
 	recorder := httptest.NewRecorder()
 	server.pollOutbox(recorder, req)
-	if recorder.Code != http.StatusConflict {
+	if recorder.Code != http.StatusUpgradeRequired {
 		t.Fatalf("status %d: %s", recorder.Code, recorder.Body.String())
 	}
 }

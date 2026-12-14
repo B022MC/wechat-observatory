@@ -148,7 +148,13 @@ func (s *Store) WithDeviceAccountLock(ctx context.Context, device string, fn fun
 		return err
 	}
 	defer conn.Close()
-	digest := sha256.Sum256([]byte(device))
+	// Existing tables use a case/accent-insensitive device key. Hash the stored
+	// canonical name so collation aliases cannot acquire different replica locks.
+	lockDevice := device
+	if err := conn.QueryRowContext(ctx, `SELECT name FROM bridge_devices WHERE name=?`, device).Scan(&lockDevice); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	digest := sha256.Sum256([]byte(lockDevice))
 	lock := fmt.Sprintf("account:%x", digest[:28])
 	var acquired sql.NullInt64
 	if err := conn.QueryRowContext(ctx, "SELECT GET_LOCK(?, 10)", lock).Scan(&acquired); err != nil {
@@ -171,14 +177,14 @@ func (s *Store) WithDeviceAccountLock(ctx context.Context, device string, fn fun
 
 func scanAccountBinding(row *sql.Row) (bridge.AccountBinding, bool, error) {
 	var b bridge.AccountBinding
-	err := row.Scan(&b.Device, &b.InstanceID, &b.SessionID, &b.Generation, &b.OwnerWxID, &b.CredentialID, &b.AuthVersion, &b.Epoch)
+	err := row.Scan(&b.Device, &b.InstanceID, &b.SessionID, &b.Generation, &b.OwnerWxID, &b.CredentialID, &b.AuthVersion, &b.Epoch, &b.AuthorityID, &b.ApprovalRevision)
 	if errors.Is(err, sql.ErrNoRows) {
 		return b, false, nil
 	}
 	return b, err == nil, err
 }
 
-const accountBindingColumns = "device,instance_id,session_id,generation,owner_wxid,credential_id,auth_version,epoch"
+const accountBindingColumns = "device,instance_id,session_id,generation,owner_wxid,credential_id,auth_version,epoch,authority_id,approval_revision"
 
 func (s *Store) CurrentAccountBinding(ctx context.Context, device string) (bridge.AccountBinding, bool, error) {
 	return scanAccountBinding(s.executor(ctx).QueryRowContext(ctx, "SELECT "+accountBindingColumns+" FROM bridge_module_account_current WHERE device=?", device))
@@ -217,6 +223,13 @@ func (s *Store) RegisterAccountBinding(ctx context.Context, b bridge.AccountBind
 		return b, err
 	}
 	defer tx.Rollback()
+	policy, err := s.validateBindingTx(ctx, tx, b, apiKey, previous, exists)
+	if err != nil {
+		return b, err
+	}
+	if device.Name != b.Device || device.WxID != b.OwnerWxID {
+		return b, bridge.ErrAdmissionConflict
+	}
 	if exists && previous.SameSession(b) {
 		b.Epoch = previous.Epoch
 	} else {
@@ -229,7 +242,7 @@ func (s *Store) RegisterAccountBinding(ctx context.Context, b bridge.AccountBind
 		b.Epoch = epoch + 1
 		if _, err := tx.ExecContext(ctx, `UPDATE bridge_module_outbox SET status='cancelled',
 			last_error='account session changed',lease_until=NULL
-			WHERE device=? AND (status='leased' OR (status='pending' AND NOT (owner_wxid <=> ?)))`, b.Device, b.OwnerWxID); err != nil {
+			WHERE device=? AND (status='leased' OR (status='pending' AND NOT (BINARY owner_wxid <=> BINARY ?)))`, b.Device, b.OwnerWxID); err != nil {
 			return b, err
 		}
 		// A session already in history is being reactivated by its installation
@@ -240,14 +253,17 @@ func (s *Store) RegisterAccountBinding(ctx context.Context, b bridge.AccountBind
 			return b, err
 		}
 		if known == 0 {
-			if _, err := tx.ExecContext(ctx, "INSERT INTO bridge_module_account_history ("+accountBindingColumns+") VALUES (?,?,?,?,?,?,?,?)",
-				b.Device, b.InstanceID, b.SessionID, b.Generation, b.OwnerWxID, b.CredentialID, b.AuthVersion, b.Epoch); err != nil {
+			if _, err := tx.ExecContext(ctx, "INSERT INTO bridge_module_account_history ("+accountBindingColumns+") VALUES (?,?,?,?,?,?,?,?,?,?)",
+				b.Device, b.InstanceID, b.SessionID, b.Generation, b.OwnerWxID, b.CredentialID, b.AuthVersion, b.Epoch, b.AuthorityID, b.ApprovalRevision); err != nil {
 				return b, err
 			}
 		}
-		if _, err := tx.ExecContext(ctx, "INSERT INTO bridge_module_account_current ("+accountBindingColumns+") VALUES (?,?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE "+
-			"instance_id=VALUES(instance_id),session_id=VALUES(session_id),generation=VALUES(generation),owner_wxid=VALUES(owner_wxid),credential_id=VALUES(credential_id),auth_version=VALUES(auth_version),epoch=VALUES(epoch)",
-			b.Device, b.InstanceID, b.SessionID, b.Generation, b.OwnerWxID, b.CredentialID, b.AuthVersion, b.Epoch); err != nil {
+		if _, err := tx.ExecContext(ctx, "INSERT INTO bridge_module_account_current ("+accountBindingColumns+") VALUES (?,?,?,?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE "+
+			"instance_id=VALUES(instance_id),session_id=VALUES(session_id),generation=VALUES(generation),owner_wxid=VALUES(owner_wxid),credential_id=VALUES(credential_id),auth_version=VALUES(auth_version),epoch=VALUES(epoch),authority_id=VALUES(authority_id),approval_revision=VALUES(approval_revision)",
+			b.Device, b.InstanceID, b.SessionID, b.Generation, b.OwnerWxID, b.CredentialID, b.AuthVersion, b.Epoch, b.AuthorityID, b.ApprovalRevision); err != nil {
+			return b, err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM bridge_device_session_lease WHERE device=?`, b.Device); err != nil {
 			return b, err
 		}
 	}
@@ -261,5 +277,10 @@ func (s *Store) RegisterAccountBinding(ctx context.Context, b bridge.AccountBind
 		last_register_at=CURRENT_TIMESTAMP,last_error=NULL`, b.Device, b.OwnerWxID, apiKey); err != nil {
 		return b, err
 	}
+	policy.CompleteBinding(b, previous, time.Now())
+	if err := saveAdmissionTx(ctx, tx, b.Device, policy); err != nil {
+		return b, err
+	}
+	b.Takeover, b.ExpectedEpoch, b.TakeoverAfter = "", 0, 0
 	return b, tx.Commit()
 }

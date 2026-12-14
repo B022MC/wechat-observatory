@@ -58,13 +58,13 @@ func (r *diagnosticRecorder) snapshot() []ModuleDiagnostic {
 func newDiagnosticService() (*Service, *diagnosticRecorder) {
 	recorder := &diagnosticRecorder{}
 	service := NewService(Config{
-		DefaultDevice: "61538M",
+		DefaultDevice: "demo-M",
 		Devices: map[string]config.Device{
-			"61538M": {Name: "61538M", Nickname: "61538M", Timeout: time.Second},
+			"demo-M": {Name: "demo-M", Nickname: "demo-M", Timeout: time.Second},
 		},
 		APIKeys: map[string]config.APIKey{
-			"m-key-live": {Code: "m-key-live", Device: "61538M"},
-			"m-key-off":  {Code: "m-key-off", Device: "61538H", Disabled: true},
+			"m-key-live": {Code: "m-key-live", Device: "demo-M"},
+			"m-key-off":  {Code: "m-key-off", Device: "demo-H", Disabled: true},
 		},
 	}, WithPersistence(recorder))
 	return service, recorder
@@ -75,8 +75,8 @@ func TestModuleDiagnosticResolvesKeyWithoutStoringIt(t *testing.T) {
 	cases := []struct {
 		key, wantStatus, wantDevice string
 	}{
-		{"m-key-live", DiagnosticKeyValid, "61538M"},
-		{"m-key-off", DiagnosticKeyDisabled, "61538H"},
+		{"m-key-live", DiagnosticKeyValid, "demo-M"},
+		{"m-key-off", DiagnosticKeyDisabled, "demo-H"},
 		{"typo-key", DiagnosticKeyUnknown, ""},
 		{"", DiagnosticKeyMissing, ""},
 	}
@@ -134,7 +134,7 @@ func TestDiagnosticUploadEndpointIsBoundedAndAlwaysAccepted(t *testing.T) {
 		handler.ServeHTTP(rec, req)
 		return rec.Code
 	}
-	if code := post(`{"api_key":"typo-key","device":"61538W","stage":"register","message":"invalid api key"}`); code != http.StatusAccepted {
+	if code := post(`{"api_key":"typo-key","device":"demo-W","stage":"register","message":"invalid api key"}`); code != http.StatusAccepted {
 		t.Fatalf("upload status=%d", code)
 	}
 	items := recorder.snapshot()
@@ -161,7 +161,7 @@ func TestDiagnosticUploadEndpointIsBoundedAndAlwaysAccepted(t *testing.T) {
 func TestRegisterFailureIsRecordedWithoutChangingResponse(t *testing.T) {
 	service, recorder := newDiagnosticService()
 	handler := NewHTTPServer(service, "admin").Handler()
-	body, _ := json.Marshal(ModuleRegistrationRequest{APIKey: "typo-key", Device: "61538M", WxID: "wxid_princess"})
+	body, _ := json.Marshal(ModuleRegistrationRequest{APIKey: "typo-key", Device: "demo-M", WxID: "wxid_princess"})
 	req := httptest.NewRequest(http.MethodPost, "/module/register", bytes.NewReader(body))
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
@@ -194,11 +194,11 @@ func TestDiagnosticListRequiresAdmin(t *testing.T) {
 	}
 	handler := NewHTTPServer(service, "admin").Handler()
 	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/module-diagnostics?device=61538M", nil))
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/module-diagnostics?device=demo-M", nil))
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("anonymous list status=%d", rec.Code)
 	}
-	req := httptest.NewRequest(http.MethodGet, "/api/module-diagnostics?device=61538M", nil)
+	req := httptest.NewRequest(http.MethodGet, "/api/module-diagnostics?device=demo-M", nil)
 	req.Header.Set("X-Bridge-Password", "admin")
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)

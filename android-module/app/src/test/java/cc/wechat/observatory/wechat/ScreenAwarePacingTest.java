@@ -87,4 +87,23 @@ public final class ScreenAwarePacingTest {
         assertTrue(pacing.describe().contains("screen=on"));
         assertTrue(pacing.describe().contains("wakePending=true"));
     }
+
+    @Test
+    public void screenOffFloorIsConfigurablePerInstallation() {
+        ScreenAwarePacing pacing = new ScreenAwarePacing();
+
+        pacing.onScreenOff();
+
+        // A duty phone may ask for a 2 s floor instead of the 15 s default.
+        assertEquals(2000L, pacing.paceDelay(1000L, 2000L));
+        // A floor below the configured interval never shortens the interval.
+        assertEquals(1000L, pacing.paceDelay(1000L, 500L));
+        // A long interval stays long.
+        assertEquals(60000L, pacing.paceDelay(60000L, 2000L));
+        // Negative inputs collapse to zero rather than producing a negative sleep.
+        assertEquals(0L, pacing.paceDelay(-5L, 0L));
+        // The screen-on path ignores the floor entirely.
+        ScreenAwarePacing onScreen = new ScreenAwarePacing();
+        assertEquals(1000L, onScreen.paceDelay(1000L, 2000L));
+    }
 }

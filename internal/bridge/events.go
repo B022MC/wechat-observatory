@@ -25,32 +25,35 @@ const (
 )
 
 type MessageEvent struct {
-	AccountSession string    `json:"account_session,omitempty"`
-	Sequence       int64     `json:"-"`
-	EventKey       string    `json:"event_key,omitempty"`
-	APIKey         string    `json:"api_key,omitempty"`
-	ID             string    `json:"id"`
-	EventID        int64     `json:"event_id"`
-	ChatRecordID   int64     `json:"chat_record_id"`
-	Device         string    `json:"device"`
-	OwnerWxID      string    `json:"owner_wxid,omitempty"`
-	From           string    `json:"from"`
-	To             string    `json:"to"`
-	RoomID         string    `json:"room_id"`
-	Sender         string    `json:"sender"`
-	Text           string    `json:"text"`
-	MessageType    int32     `json:"message_type"`
-	MediaKind      string    `json:"media_kind,omitempty"`
-	MediaMime      string    `json:"media_mime,omitempty"`
-	MediaName      string    `json:"media_name,omitempty"`
-	MediaURL       string    `json:"media_url,omitempty"`
-	MediaSize      int64     `json:"media_size,omitempty"`
-	MediaBase64    string    `json:"media_base64,omitempty"`
-	CreateTime     int64     `json:"create_time"`
-	Direction      Direction `json:"direction"`
-	RawProvider    string    `json:"raw_provider"`
-	ChatKind       ChatKind  `json:"chat_kind,omitempty"`
-	Conversation   string    `json:"chat_id,omitempty"`
+	AccountGeneration int64           `json:"account_generation,omitempty"`
+	SourceReceipt     string          `json:"source_receipt,omitempty"`
+	SourceProvenance  *RecoverySource `json:"-"`
+	AccountSession    string          `json:"account_session,omitempty"`
+	Sequence          int64           `json:"-"`
+	EventKey          string          `json:"event_key,omitempty"`
+	APIKey            string          `json:"api_key,omitempty"`
+	ID                string          `json:"id"`
+	EventID           int64           `json:"event_id"`
+	ChatRecordID      int64           `json:"chat_record_id"`
+	Device            string          `json:"device"`
+	OwnerWxID         string          `json:"owner_wxid,omitempty"`
+	From              string          `json:"from"`
+	To                string          `json:"to"`
+	RoomID            string          `json:"room_id"`
+	Sender            string          `json:"sender"`
+	Text              string          `json:"text"`
+	MessageType       int32           `json:"message_type"`
+	MediaKind         string          `json:"media_kind,omitempty"`
+	MediaMime         string          `json:"media_mime,omitempty"`
+	MediaName         string          `json:"media_name,omitempty"`
+	MediaURL          string          `json:"media_url,omitempty"`
+	MediaSize         int64           `json:"media_size,omitempty"`
+	MediaBase64       string          `json:"media_base64,omitempty"`
+	CreateTime        int64           `json:"create_time"`
+	Direction         Direction       `json:"direction"`
+	RawProvider       string          `json:"raw_provider"`
+	ChatKind          ChatKind        `json:"chat_kind,omitempty"`
+	Conversation      string          `json:"chat_id,omitempty"`
 }
 
 func (e MessageEvent) Validate() error {
@@ -218,7 +221,7 @@ func (req ModuleRegistrationRequest) Validate(defaultDevice string) (ModuleRegis
 	req.APIKey = strings.TrimSpace(req.APIKey)
 	req.Device = strings.TrimSpace(req.Device)
 	req.WxID = strings.TrimSpace(req.WxID)
-	req.Nickname = strings.TrimSpace(req.Nickname)
+	req.Nickname = truncateRunes(strings.TrimSpace(req.Nickname), 255)
 	req.Takeover = strings.ToLower(strings.TrimSpace(req.Takeover))
 	if req.Takeover != TakeoverForeground {
 		req.Takeover = ""
@@ -232,6 +235,9 @@ func (req ModuleRegistrationRequest) Validate(defaultDevice string) (ModuleRegis
 	}
 	if req.WxID == "" {
 		return req, errors.New("wxid is required")
+	}
+	if len([]rune(req.WxID)) > 191 {
+		return req, errors.New("wxid exceeds 191 characters")
 	}
 	return req, nil
 }
@@ -281,6 +287,14 @@ type ModuleAckItem struct {
 	Status       string `json:"status"`
 	Error        string `json:"error,omitempty"`
 	ChatRecordID int64  `json:"chat_record_id,omitempty"`
+}
+
+func (req ModuleAckRequest) hasNativeSentReceipt() bool {
+	if len(req.Items) != 1 || len(req.IDs) != 0 || req.AccountSession == "" || req.WxID == "" {
+		return false
+	}
+	a := req.Items[0]
+	return a.Status == "sent" && a.ID > 0 && a.ChatRecordID > 0 && a.Error == ""
 }
 
 func (req ModuleAckRequest) Validate(defaultDevice string) (ModuleAckRequest, error) {

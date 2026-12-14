@@ -3,7 +3,6 @@ package bridge
 import (
 	"context"
 	"errors"
-	"fmt"
 	"strings"
 	"time"
 
@@ -19,12 +18,25 @@ type AccountBinding struct {
 	Device, InstanceID, SessionID, OwnerWxID, CredentialID string
 	Generation, AuthVersion                                int64
 	Epoch                                                  int64
+	AuthorityID                                            string
+	ActivatedAt                                            time.Time
+	ApprovalRevision                                       int64
+	// Registration-only takeover proof, rechecked by the durable transaction.
+	Takeover      string
+	ExpectedEpoch int64
+	TakeoverAfter time.Duration
 }
 
 // SameSession compares the client-provided identity of a binding, ignoring the
 // server-assigned epoch.
 func (b AccountBinding) SameSession(other AccountBinding) bool {
 	b.Epoch, other.Epoch = 0, 0
+	b.AuthorityID, other.AuthorityID = "", ""
+	b.ApprovalRevision, other.ApprovalRevision = 0, 0
+	b.Takeover, other.Takeover = "", ""
+	b.ExpectedEpoch, other.ExpectedEpoch = 0, 0
+	b.TakeoverAfter, other.TakeoverAfter = 0, 0
+	b.ActivatedAt, other.ActivatedAt = time.Time{}, time.Time{}
 	return b == other
 }
 
@@ -119,14 +131,10 @@ func (s *Service) RegisterModule(ctx context.Context, req ModuleRegistrationRequ
 		if err != nil {
 			return err
 		}
-		if req.AccountSession == "" && req.InstanceID == "" && req.AccountGeneration == 0 {
-			if protected {
-				return ErrAccountSession
-			}
-			result, err = s.registerModule(ctx, req)
-			return err
+		if req.AccountSession == "" || req.InstanceID == "" || req.AccountGeneration <= 0 {
+			return ErrApprovalIdentityRequired
 		}
-		if !validAccountToken(req.AccountSession) || !validAccountToken(req.InstanceID) || req.AccountGeneration <= 0 || strings.HasPrefix(req.WxID, "acct_") {
+		if !validAccountToken(req.AccountSession) || !validAccountToken(req.InstanceID) || strings.HasPrefix(req.WxID, "acct_") {
 			return ErrAccountSession
 		}
 		binding := AccountBinding{Device: deviceName, InstanceID: req.InstanceID, SessionID: req.AccountSession,
@@ -146,6 +154,34 @@ func (s *Service) RegisterModule(ctx context.Context, req ModuleRegistrationRequ
 		}
 		if seenBefore && (binding.Generation < maxGeneration || (binding.Generation == maxGeneration && !exists)) {
 			return ErrAccountSession
+		}
+		policy, err := s.admission(ctx, deviceName)
+		if err != nil {
+			return err
+		}
+		now := s.now()
+		policy.Observe(req, now)
+		approval, approvalErr := policy.CheckIdentity(req.InstanceID, req.WxID)
+		if s.cfg.TrustActiveKeys && approvalErr != nil && !errors.Is(approvalErr, ErrApprovalRevoked) {
+			policy.TrustObservedKey(req, now)
+			approval, approvalErr = policy.CheckIdentity(req.InstanceID, req.WxID)
+		}
+		// Historical sessions invalidated by an authority/revision change may
+		// retain the same rejection, but cannot supply fresh pending evidence.
+		if errors.Is(approvalErr, ErrApprovalPending) && (!exists || (approval != nil && previous.AuthorityID == policy.AuthorityID && previous.ApprovalRevision == approval.ApprovalRevision)) {
+			policy.recordPendingRejection(req, key, now)
+		}
+		// Persist observation/evidence exactly once, retaining storage-error
+		// precedence over the original approval rejection.
+		if err := s.saveAdmission(ctx, deviceName, policy, false, nil); err != nil {
+			return err
+		}
+		if approvalErr != nil {
+			return approvalErr
+		}
+		binding.AuthorityID, binding.ApprovalRevision = policy.AuthorityID, approval.ApprovalRevision
+		if exists && (previous.AuthorityID != binding.AuthorityID || previous.ApprovalRevision != binding.ApprovalRevision) {
+			return ErrAdmissionConflict
 		}
 		sameInstallation := protected && current.InstanceID == binding.InstanceID
 		if sameInstallation && (binding.Generation < current.Generation ||
@@ -167,6 +203,7 @@ func (s *Service) RegisterModule(ctx context.Context, req ModuleRegistrationRequ
 				return s.standbyError(ctx, deviceName, current)
 			}
 		}
+		binding.Takeover, binding.ExpectedEpoch, binding.TakeoverAfter = takeover, current.Epoch, s.takeoverAfter
 		device, _, err := s.lookupDevice(ctx, deviceName)
 		if err != nil {
 			return err
@@ -191,10 +228,10 @@ func (s *Service) RegisterModule(ctx context.Context, req ModuleRegistrationRequ
 		if err := s.touchInstallation(ctx, seen); err != nil {
 			return err
 		}
-		if err := s.clearSwitchRequest(ctx, deviceName, binding.InstanceID); err != nil {
-			return err
-		}
+		// The durable store completes/cancels the frozen switch in its binding
+		// transaction; the memory backend does so under the same account lock.
 		s.setCachedDevice(device)
+		s.recordMemoryAdmissionActivity(binding)
 		result = &ModuleRegistrationResult{Device: moduleDeviceView(device), AccountSession: binding.SessionID,
 			AccountGeneration: binding.Generation, Takeover: takeover}
 		return nil
@@ -203,6 +240,48 @@ func (s *Service) RegisterModule(ctx context.Context, req ModuleRegistrationRequ
 }
 
 func (s *Service) registerMemoryBinding(ctx context.Context, binding, current AccountBinding, protected, exists bool) (AccountBinding, error) {
+	// Re-read rather than trust a caller's claimed current/history flags.
+	current, protected = s.accountCurrent[binding.Device]
+	_, exists = s.accountHistory[binding.Device+"\x00"+binding.SessionID]
+	policy, err := s.admission(ctx, binding.Device)
+	if err != nil {
+		return binding, err
+	}
+	if err := policy.CheckBinding(binding); err != nil {
+		return binding, err
+	}
+	if exists {
+		old := s.accountHistory[binding.Device+"\x00"+binding.SessionID]
+		if !old.SameSession(binding) || old.AuthorityID != binding.AuthorityID || old.ApprovalRevision != binding.ApprovalRevision {
+			return binding, ErrAdmissionConflict
+		}
+	}
+	if binding.Takeover == takeoverAdmin && !policy.MatchSwitch(binding, current, s.now()) {
+		return binding, ErrAdmissionConflict
+	}
+	max, found, err := s.maxInstallationGeneration(ctx, binding.Device, binding.InstanceID)
+	if err != nil {
+		return binding, err
+	}
+	if found && (binding.Generation < max || binding.Generation == max && !exists) {
+		return binding, ErrAccountSession
+	}
+	if protected && current.InstanceID != binding.InstanceID {
+		if binding.ExpectedEpoch != current.Epoch {
+			return binding, ErrAdmissionConflict
+		}
+		switch binding.Takeover {
+		case TakeoverForeground:
+		case takeoverAdmin:
+		case takeoverStale:
+			rec, found := s.accountInstallations[installationKey(binding.Device, current.InstanceID)]
+			if !found || s.now().Sub(rec.LastSeenAt) <= s.takeoverAfter {
+				return binding, ErrAdmissionConflict
+			}
+		default:
+			return binding, ErrAdmissionConflict
+		}
+	}
 	if protected && current.SameSession(binding) {
 		binding.Epoch = current.Epoch
 		return binding, nil
@@ -221,9 +300,15 @@ func (s *Service) registerMemoryBinding(ctx context.Context, binding, current Ac
 		}
 	}
 	binding.Epoch = epoch + 1
+	binding.ActivatedAt = s.now()
+	binding.Takeover, binding.ExpectedEpoch, binding.TakeoverAfter = "", 0, 0
 	s.accountCurrent[binding.Device] = binding
 	if !exists {
 		s.accountHistory[binding.Device+"\x00"+binding.SessionID] = binding
+	}
+	policy.CompleteBinding(binding, current, s.now())
+	if err := s.saveAdmission(ctx, binding.Device, policy, false, nil); err != nil {
+		return binding, err
 	}
 	return binding, nil
 }
@@ -235,6 +320,10 @@ func (s *Service) withModuleAccount(ctx context.Context, apiKey, owner, session 
 	if err != nil {
 		return err
 	}
+	return s.withAuthorizedModuleAccount(ctx, auth, apiKey, owner, session, historical, fn)
+}
+
+func (s *Service) withAuthorizedModuleAccount(ctx context.Context, auth moduleAPIKeyAuth, apiKey, owner, session string, historical bool, fn func(context.Context, string) error) error {
 	return s.withAccountLock(ctx, auth.Device, func(ctx context.Context) error {
 		fresh, err := s.authorizeModuleAPIKey(ctx, apiKey)
 		if err != nil {
@@ -249,25 +338,30 @@ func (s *Service) withModuleAccount(ctx context.Context, apiKey, owner, session 
 		}
 		owner = strings.TrimSpace(owner)
 		if session == "" {
-			if protected {
-				return ErrAccountSession
-			}
-			active := s.deviceWxID(ctx, fresh.Device)
-			if owner == "" {
-				owner = active
-			}
-			if owner == "" || active != "" && owner != active {
-				return fmt.Errorf("%w: module wxid is not current device wxid", ErrAccountSession)
-			}
-			return fn(ctx, owner)
+			return ErrApprovalIdentityRequired
 		}
 		binding, found, err := s.findBinding(ctx, fresh.Device, session)
 		if err != nil {
 			return err
 		}
+		if owner == "" && found {
+			owner = binding.OwnerWxID
+		}
 		if !protected || !found || binding.CredentialID != fresh.Key.CredentialID || binding.AuthVersion != fresh.Key.AuthVersion ||
 			owner != binding.OwnerWxID || (!historical && !binding.SameSession(current)) {
 			return ErrAccountSession
+		}
+		policy, err := s.admission(ctx, fresh.Device)
+		if err != nil {
+			return err
+		}
+		if err := policy.CheckBinding(binding); err != nil {
+			return err
+		}
+		if !historical {
+			if err := policy.CheckBinding(current); err != nil {
+				return err
+			}
 		}
 		return fn(ctx, binding.OwnerWxID)
 	})
@@ -293,6 +387,13 @@ func (s *Service) Ingest(ctx context.Context, event MessageEvent) (result *Inges
 			return ErrAccountSession
 		}
 		event.OwnerWxID = owner
+		event.SourceReceipt, event.SourceProvenance, event.AccountGeneration = "", nil, 0
+		if err := s.captureRecoverySource(ctx, &event); err != nil {
+			return err
+		}
+		if event.SourceProvenance != nil {
+			event.AccountGeneration = event.SourceProvenance.Epoch
+		}
 		result, err = s.ingest(ctx, event)
 		return err
 	})
@@ -318,9 +419,22 @@ func (s *Service) PollOutbox(ctx context.Context, req ModulePollRequest) (items 
 }
 
 func (s *Service) AckOutbox(ctx context.Context, req ModuleAckRequest) (items []ModuleOutboxItem, err error) {
-	err = s.withModuleAccount(ctx, req.APIKey, req.WxID, req.AccountSession, false, func(ctx context.Context, owner string) error {
+	auth, err := s.authorizeModuleAPIKey(ctx, req.APIKey)
+	if err != nil {
+		return nil, err
+	}
+	_, enabled := s.cfg.DurableAckDevices[auth.Device]
+	durable := enabled && req.hasNativeSentReceipt()
+	if durable {
+		// The phone has already sent the message. Finish this authenticated receipt
+		// even if its HTTP connection drops, with time for the 10s account lock.
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 12*time.Second)
+		defer cancel()
+	}
+	err = s.withAuthorizedModuleAccount(ctx, auth, req.APIKey, req.WxID, req.AccountSession, false, func(ctx context.Context, owner string) error {
 		req.WxID = owner
-		items, err = s.ackOutbox(ctx, req)
+		items, err = s.ackOutbox(ctx, req, durable)
 		return err
 	})
 	return
@@ -330,6 +444,27 @@ func (s *Service) SendText(ctx context.Context, req SendTextRequest) (id int64, 
 	device := firstNonEmpty(strings.TrimSpace(req.Device), s.cfg.DefaultDevice)
 	req.Device = device
 	err = s.withAccountLock(ctx, device, func(ctx context.Context) error {
+		current, found, readErr := s.currentBinding(ctx, device)
+		if readErr != nil {
+			return readErr
+		}
+		if !found {
+			return ErrApprovalPending
+		}
+		policy, readErr := s.admission(ctx, device)
+		if readErr != nil {
+			return readErr
+		}
+		if err := policy.CheckBinding(current); err != nil {
+			return err
+		}
+		key, active, readErr := s.lookupAPIKeyByCredentialRef(ctx, current.CredentialID)
+		if readErr != nil {
+			return readErr
+		}
+		if !active || key.Disabled || key.AuthVersion != current.AuthVersion || apiKeyDeviceName(key) != device {
+			return ErrAccountSession
+		}
 		if req.AccountGeneration != nil {
 			current, _, readErr := s.currentBinding(ctx, device)
 			if readErr != nil {

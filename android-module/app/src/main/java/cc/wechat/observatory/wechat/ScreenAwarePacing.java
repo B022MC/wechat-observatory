@@ -38,11 +38,24 @@ public final class ScreenAwarePacing {
 
     /** The requested delay, widened while the screen is off. */
     public synchronized long paceDelay(long baseDelayMs) {
+        return paceDelay(baseDelayMs, SCREEN_OFF_MIN_DELAY_MS);
+    }
+
+    /**
+     * The requested delay widened by a caller-supplied screen-off floor.
+     *
+     * <p>A phone that answers WeChat commands is a duty device: waiting 15 s
+     * between idle polls turns a queued reply into a visible delay. The floor
+     * comes from {@code screen_off_min_delay_ms} so one installation can ask
+     * for a tighter loop without changing the default behaviour of others.
+     */
+    public synchronized long paceDelay(long baseDelayMs, long screenOffMinDelayMs) {
         long base = baseDelayMs < 0L ? 0L : baseDelayMs;
         if (screenOn) {
             return base;
         }
-        return Math.max(base, SCREEN_OFF_MIN_DELAY_MS);
+        long floor = screenOffMinDelayMs < 0L ? 0L : screenOffMinDelayMs;
+        return Math.max(base, floor);
     }
 
     /** Caps a pending sleep so screen transitions are picked up promptly. */

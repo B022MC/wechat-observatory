@@ -210,52 +210,47 @@ func (s *Service) installationByID(ctx context.Context, device string, id int64)
 }
 
 func (s *Service) currentSwitchRequest(ctx context.Context, device string) (AccountSwitchRequest, bool, error) {
-	var req AccountSwitchRequest
-	var ok bool
-	if store, isStore := s.accountStore(); isStore {
-		var err error
-		if req, ok, err = store.CurrentSwitchRequest(ctx, device); err != nil {
-			return AccountSwitchRequest{}, false, err
-		}
-	} else {
-		req, ok = s.accountSwitch[device]
+	p, err := s.admission(ctx, device)
+	if err != nil {
+		return AccountSwitchRequest{}, false, err
 	}
-	if !ok || !s.now().Before(req.ExpiresAt) {
+	p.ExpireSwitches(s.now())
+	sw := p.Switches[p.LatestSwitch]
+	if sw == nil || sw.Status != "requested" {
 		return AccountSwitchRequest{}, false, nil
 	}
-	return req, true, nil
-}
-
-func (s *Service) setSwitchRequest(ctx context.Context, req AccountSwitchRequest) error {
-	if store, ok := s.accountStore(); ok {
-		return store.SetSwitchRequest(ctx, req)
-	}
-	s.accountSwitch[req.Device] = req
-	return nil
-}
-
-func (s *Service) clearSwitchRequest(ctx context.Context, device, instance string) error {
-	if store, ok := s.accountStore(); ok {
-		return store.ClearSwitchRequest(ctx, device, instance)
-	}
-	if current, ok := s.accountSwitch[device]; ok && (instance == "" || current.InstanceID == instance) {
-		delete(s.accountSwitch, device)
-	}
-	return nil
+	return AccountSwitchRequest{Device: device, InstanceID: sw.InstanceID, ExpiresAt: sw.ExpiresAt}, true, nil
 }
 
 // takeoverReason decides whether another installation may replace the current
 // one. An empty reason means the caller stays on standby.
 func (s *Service) takeoverReason(ctx context.Context, device string, current AccountBinding, req ModuleRegistrationRequest) (string, error) {
-	if req.Takeover == TakeoverForeground && !s.cfg.DisableForegroundTakeover {
-		return TakeoverForeground, nil
-	}
-	switchReq, ok, err := s.currentSwitchRequest(ctx, device)
+	p, err := s.admission(ctx, device)
 	if err != nil {
 		return "", err
 	}
-	if ok && switchReq.InstanceID == req.InstanceID {
+	a, err := p.CheckIdentity(req.InstanceID, req.WxID)
+	if err != nil {
+		return "", err
+	}
+	b := AccountBinding{InstanceID: req.InstanceID, OwnerWxID: req.WxID, AuthorityID: p.AuthorityID, ApprovalRevision: a.ApprovalRevision}
+	if sw := p.Switches[p.LatestSwitch]; sw != nil && sw.Status == "requested" && sw.Source != nil {
+		key, found, err := s.lookupAPIKeyByCredentialRef(ctx, current.CredentialID)
+		if err != nil {
+			return "", err
+		}
+		if !found || key.Disabled || key.AuthVersion != current.AuthVersion || apiKeyDeviceName(key) != device {
+			sw.Status = "cancelled"
+		}
+	}
+	if p.MatchSwitch(b, current, s.now()) {
 		return takeoverAdmin, nil
+	}
+	if err := s.saveAdmission(ctx, device, p, false, nil); err != nil {
+		return "", err
+	}
+	if req.Takeover == TakeoverForeground && !s.cfg.DisableForegroundTakeover {
+		return TakeoverForeground, nil
 	}
 	active, found, err := s.findInstallation(ctx, device, current.InstanceID)
 	if err != nil {
@@ -339,9 +334,12 @@ func (s *Service) loadInstallations(ctx context.Context) ([]InstallationRecord, 
 			records = append(records, copyRec)
 		}
 	}
-	requests := make([]AccountSwitchRequest, 0, len(s.accountSwitch))
-	for _, req := range s.accountSwitch {
-		requests = append(requests, req)
+	requests := make([]AccountSwitchRequest, 0, len(s.admissionMemory))
+	for device, p := range s.admissionMemory {
+		p.ExpireSwitches(s.now())
+		if sw := p.Switches[p.LatestSwitch]; sw != nil && sw.Status == "requested" {
+			requests = append(requests, AccountSwitchRequest{Device: device, InstanceID: sw.InstanceID, ExpiresAt: sw.ExpiresAt})
+		}
 	}
 	return records, requests, nil
 }
@@ -413,13 +411,24 @@ func (s *Service) RequestInstallationSwitch(ctx context.Context, device string, 
 			return err
 		}
 		if protected && current.InstanceID == rec.InstanceID {
-			if err := s.clearSwitchRequest(ctx, device, ""); err != nil {
-				return err
-			}
 			return ErrInstallationActive
 		}
-		req := AccountSwitchRequest{Device: device, InstanceID: rec.InstanceID, ExpiresAt: s.now().Add(switchRequestTTL)}
-		if err := s.setSwitchRequest(ctx, req); err != nil {
+		p, err := s.admission(ctx, device)
+		if err != nil {
+			return err
+		}
+		if s.cfg.TrustActiveKeys {
+			obs, observed := p.Observed[rec.InstanceID]
+			if !observed || obs.OwnerWxID != rec.OwnerWxID || s.now().Sub(obs.LastSeenAt) > standbyFreshness {
+				return ErrTargetNotRegistered
+			}
+		}
+		a, err := p.CheckIdentity(rec.InstanceID, rec.OwnerWxID)
+		if err != nil {
+			return err
+		}
+		req, err := s.requestAdmissionSwitch(ctx, device, AdmissionSwitchRequest{AuthorityID: p.AuthorityID, InstanceID: rec.InstanceID, OwnerWxID: rec.OwnerWxID, ApprovalRevision: a.ApprovalRevision, ExpectedEpoch: current.Epoch, RequestKey: "direct_" + generateSessionToken(), ActorRef: "observatory-direct-admin"})
+		if err != nil {
 			return err
 		}
 		view = ModuleSwitchRequestView{InstallationID: rec.ID, ExpiresAt: formatTimeRFC3339Nano(req.ExpiresAt)}

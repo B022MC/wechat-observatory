@@ -18,9 +18,12 @@ func (c *testClock) Advance(duration time.Duration) { c.now = c.now.Add(duration
 
 func newClockedService(t *testing.T) (*Service, *testClock) {
 	t.Helper()
-	s := newTestService("")
+	s := newEmptyAdmissionService()
 	clock := &testClock{now: time.Date(2026, 10, 3, 12, 0, 0, 0, time.UTC)}
 	s.clock = clock.Now
+	for _, req := range []ModuleRegistrationRequest{phoneRegistration("a", "wxid_self", 1), phoneRegistration("b", "wxid_self", 1), phoneRegistration("b", "wxid_other", 1), phoneRegistration("b", "wxid_clone", 1)} {
+		authorizeFixture(t, s, req)
+	}
 	return s, clock
 }
 

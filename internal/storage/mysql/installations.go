@@ -3,6 +3,7 @@ package mysql
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"time"
 
@@ -105,47 +106,47 @@ func (s *Store) ListInstallations(ctx context.Context, since time.Time) ([]bridg
 	return out, rows.Err()
 }
 
+// Old installation-only requests lack a frozen identity/revision and are never
+// authoritative after admission migration. These methods are legacy projections.
 func (s *Store) CurrentSwitchRequest(ctx context.Context, device string) (bridge.AccountSwitchRequest, bool, error) {
-	var req bridge.AccountSwitchRequest
-	err := s.executor(ctx).QueryRowContext(ctx, `SELECT device, target_instance_id, expires_at
-		FROM bridge_module_switch_requests WHERE device=?`, device).Scan(&req.Device, &req.InstanceID, &req.ExpiresAt)
-	if errors.Is(err, sql.ErrNoRows) {
+	p, err := s.LoadAdmission(ctx, device)
+	if err != nil {
+		return bridge.AccountSwitchRequest{}, false, err
+	}
+	p.ExpireSwitches(time.Now())
+	sw := p.Switches[p.LatestSwitch]
+	if sw == nil || sw.Status != "requested" {
 		return bridge.AccountSwitchRequest{}, false, nil
 	}
-	return req, err == nil, err
+	return bridge.AccountSwitchRequest{Device: device, InstanceID: sw.InstanceID, ExpiresAt: sw.ExpiresAt}, true, nil
 }
-
 func (s *Store) ListSwitchRequests(ctx context.Context) ([]bridge.AccountSwitchRequest, error) {
-	rows, err := s.executor(ctx).QueryContext(ctx, `SELECT device, target_instance_id, expires_at FROM bridge_module_switch_requests`)
+	rows, err := s.executor(ctx).QueryContext(ctx, `SELECT device,state FROM bridge_device_admission`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	out := []bridge.AccountSwitchRequest{}
 	for rows.Next() {
-		var req bridge.AccountSwitchRequest
-		if err := rows.Scan(&req.Device, &req.InstanceID, &req.ExpiresAt); err != nil {
+		var device string
+		var raw []byte
+		if err := rows.Scan(&device, &raw); err != nil {
 			return nil, err
 		}
-		out = append(out, req)
+		var p bridge.AdmissionState
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, bridge.ErrAdmissionUnavailable
+		}
+		p.ExpireSwitches(time.Now())
+		if sw := p.Switches[p.LatestSwitch]; sw != nil && sw.Status == "requested" {
+			out = append(out, bridge.AccountSwitchRequest{Device: device, InstanceID: sw.InstanceID, ExpiresAt: sw.ExpiresAt})
+		}
 	}
 	return out, rows.Err()
 }
-
-func (s *Store) SetSwitchRequest(ctx context.Context, req bridge.AccountSwitchRequest) error {
-	_, err := s.executor(ctx).ExecContext(ctx, `INSERT INTO bridge_module_switch_requests (device, target_instance_id, requested_at, expires_at)
-		VALUES (?,?,CURRENT_TIMESTAMP(6),?) ON DUPLICATE KEY UPDATE target_instance_id=VALUES(target_instance_id),
-		requested_at=VALUES(requested_at), expires_at=VALUES(expires_at)`, req.Device, req.InstanceID, req.ExpiresAt)
-	return err
+func (s *Store) SetSwitchRequest(context.Context, bridge.AccountSwitchRequest) error {
+	return bridge.ErrAdmissionConflict
 }
-
-// ClearSwitchRequest removes the device request; with an instance it only
-// removes a request targeting that installation.
-func (s *Store) ClearSwitchRequest(ctx context.Context, device, instanceID string) error {
-	if instanceID == "" {
-		_, err := s.executor(ctx).ExecContext(ctx, `DELETE FROM bridge_module_switch_requests WHERE device=?`, device)
-		return err
-	}
-	_, err := s.executor(ctx).ExecContext(ctx, `DELETE FROM bridge_module_switch_requests WHERE device=? AND target_instance_id=?`, device, instanceID)
-	return err
+func (s *Store) ClearSwitchRequest(context.Context, string, string) error {
+	return bridge.ErrAdmissionConflict
 }

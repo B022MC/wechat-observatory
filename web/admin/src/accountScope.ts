@@ -8,6 +8,12 @@ export class AccountScope {
   private owner = "";
   private generation = 0;
   private chat = "";
+  private selection = 0;
+
+  // Stable across refreshes, but never reused on a return to the same chat.
+  get chatVersion() {
+    return this.selection;
+  }
 
   update(device: string, owner: string, generation: number) {
     if (device === this.device && owner === this.owner && generation === this.generation) return;
@@ -15,6 +21,7 @@ export class AccountScope {
     this.owner = owner;
     this.generation = generation;
     this.epoch++;
+    this.selection++;
     this.chat = "";
     this.sequences.clear();
   }
@@ -22,6 +29,7 @@ export class AccountScope {
   selectChat(chat: string) {
     if (chat === this.chat) return;
     this.chat = chat;
+    this.selection++;
     for (const lane of ["messages", "send"]) {
       this.sequences.set(lane, (this.sequences.get(lane) ?? 0) + 1);
     }

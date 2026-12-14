@@ -1,8 +1,11 @@
 package cc.wechat.observatory;
 
+import android.Manifest;
 import android.app.Activity;
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
+import android.os.Build;
 import android.os.Bundle;
 import android.text.InputType;
 import android.text.method.PasswordTransformationMethod;
@@ -36,6 +39,7 @@ public final class SettingsActivity extends Activity {
     private static final String DEFAULT_STALE_MESSAGE_GRACE_MS = String.valueOf(BridgeConfig.DEFAULT_STALE_MESSAGE_GRACE_MS);
     private static final String DEFAULT_STALE_MESSAGE_REPLAY_LIMIT = String.valueOf(BridgeConfig.DEFAULT_STALE_MESSAGE_REPLAY_LIMIT);
     private static final String[] SENSITIVE_CONFIG_KEYS = new String[]{"bridge_url", "api_key"};
+    private static final int REQUEST_NOTIFICATIONS = 0x0b5f;
     private static final Map<String, String> DEFAULTS = new LinkedHashMap<>();
 
     static {
@@ -45,6 +49,8 @@ public final class SettingsActivity extends Activity {
         DEFAULTS.put("poll_interval_ms", DEFAULT_POLL_INTERVAL_MS);
         DEFAULTS.put("poll_limit", DEFAULT_POLL_LIMIT);
         DEFAULTS.put("outbox_websocket_enabled", DEFAULT_OUTBOX_WEBSOCKET_ENABLED);
+        DEFAULTS.put("screen_off_min_delay_ms",
+                String.valueOf(BridgeConfig.DEFAULT_SCREEN_OFF_MIN_DELAY_MS));
         DEFAULTS.put("contact_sync_interval_ms", DEFAULT_CONTACT_SYNC_INTERVAL_MS);
         DEFAULTS.put("contact_sync_limit", DEFAULT_CONTACT_SYNC_LIMIT);
         DEFAULTS.put("contact_include_chatrooms", DEFAULT_CONTACT_INCLUDE_CHATROOMS);
@@ -64,6 +70,27 @@ public final class SettingsActivity extends Activity {
         setTitle(getString(R.string.settings_title));
         setContentView(createContentView());
         loadValues();
+        requestNotificationPermissionIfNeeded();
+        KeepAliveService.start(this);
+    }
+
+    /**
+     * Android 13+ hides a foreground-service notification until this permission
+     * is granted. The service still runs, but the operator would lose the visual
+     * "keep-alive running" cue, so ask once when the settings screen opens.
+     */
+    private void requestNotificationPermissionIfNeeded() {
+        try {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+                return;
+            }
+            if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) {
+                return;
+            }
+            requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQUEST_NOTIFICATIONS);
+        } catch (Throwable ignored) {
+            // A refused or unsupported request only hides the notification.
+        }
     }
 
     @Override

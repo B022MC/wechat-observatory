@@ -121,6 +121,17 @@ func (o *MemoryOutbox) CancelAccountOutbox(_ context.Context, device, keepOwner 
 	return nil
 }
 
+func (o *MemoryOutbox) FindSentReceipt(_ context.Context, device, owner string, ack ModuleAckItem) (ModuleOutboxItem, bool, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	for _, item := range o.items {
+		if item.ID == ack.ID && item.Device == device && item.OwnerWxID == owner && item.Status == "sent" && item.ChatRecordID == ack.ChatRecordID {
+			return item.ModuleOutboxItem, true, nil
+		}
+	}
+	return ModuleOutboxItem{}, false, nil
+}
+
 func formatRFC3339(t time.Time) string {
 	if t.IsZero() {
 		return ""

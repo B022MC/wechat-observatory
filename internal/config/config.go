@@ -32,13 +32,19 @@ type Config struct {
 	// just by opening WeChat. When false, only an admin switch or the active
 	// phone going silent past ModuleTakeoverAfter moves the binding.
 	ModuleForegroundTakeover bool
-	OfflineOutboxSweep       time.Duration
-	RetentionDays            int
-	RetentionPoll            time.Duration
-	EventIdentityV2          map[string]struct{}
-	Devices                  map[string]Device
-	APIKeys                  map[string]APIKey
-	MySQL                    MySQLConfig
+	// ModuleTrustActiveKeys treats possession of an enabled Key bound to the
+	// exact logical device as sufficient identity trust. Every registration
+	// auto-approves that exact installation+WeChat pair; explicit revocations
+	// remain terminal. Key revocation, scope and session fencing still apply.
+	ModuleTrustActiveKeys bool
+	OfflineOutboxSweep    time.Duration
+	RetentionDays         int
+	RetentionPoll         time.Duration
+	EventIdentityV2       map[string]struct{}
+	DurableAckDevices     map[string]struct{}
+	Devices               map[string]Device
+	APIKeys               map[string]APIKey
+	MySQL                 MySQLConfig
 }
 
 type MySQLConfig struct {
@@ -82,6 +88,7 @@ func LoadFromEnv() (Config, error) {
 		RetentionDays:       getenvPositiveInt("BRIDGE_HISTORY_RETENTION_DAYS", 15),
 		RetentionPoll:       getenvDuration("BRIDGE_HISTORY_RETENTION_INTERVAL", time.Hour),
 		EventIdentityV2:     parseStringSet(os.Getenv("BRIDGE_EVENT_IDENTITY_V2_DEVICES")),
+		DurableAckDevices:   parseStringSet(os.Getenv("BRIDGE_DURABLE_ACK_DEVICES")),
 		Devices:             map[string]Device{},
 		APIKeys:             map[string]APIKey{},
 		MySQL: MySQLConfig{
@@ -106,6 +113,11 @@ func LoadFromEnv() (Config, error) {
 		return Config{}, err
 	}
 	cfg.ModuleForegroundTakeover = foregroundTakeover
+	trustActiveKeys, err := getenvBool("BRIDGE_MODULE_TRUST_ACTIVE_KEYS", false)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.ModuleTrustActiveKeys = trustActiveKeys
 
 	devices, err := parseDevices(os.Getenv("BRIDGE_DEVICES"))
 	if err != nil {

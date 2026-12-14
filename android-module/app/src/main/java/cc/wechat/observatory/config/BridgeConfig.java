@@ -25,6 +25,9 @@ public final class BridgeConfig {
     public static final int DEFAULT_CONTACT_SYNC_LIMIT = 10000;
     public static final long DEFAULT_STALE_MESSAGE_GRACE_MS = 15L * 60L * 1000L;
     public static final int DEFAULT_STALE_MESSAGE_REPLAY_LIMIT = 500;
+    public static final long DEFAULT_SCREEN_OFF_MIN_DELAY_MS = 15000L;
+    public static final long MIN_SCREEN_OFF_MIN_DELAY_MS = 1000L;
+    public static final long MAX_SCREEN_OFF_MIN_DELAY_MS = 60000L;
 
     private static final String CONFIG_PROVIDER_URI = "content://cc.wechat.observatory.config/config";
     private static final String MODULE_PACKAGE = "cc.wechat.observatory";
@@ -44,6 +47,12 @@ public final class BridgeConfig {
     public long pollIntervalMs;
     public int pollLimit;
     public boolean outboxWebSocketEnabled;
+    /**
+     * How slowly an idle, screen-off phone may check the outbox. A duty phone
+     * that answers WeChat commands must keep this low; the default matches the
+     * historical 15 s floor that kept the radio quiet.
+     */
+    public long screenOffMinDelayMs;
     public long contactSyncIntervalMs;
     public int contactSyncLimit;
     public boolean includeChatrooms;
@@ -99,7 +108,10 @@ public final class BridgeConfig {
         // HTTP polling re-reads the current wxid on every cycle and is more
         // tolerant of WeChat replacing its account database while running.
         config.outboxWebSocketEnabled = booleanSetting(properties, "outbox_websocket_enabled", false);
-        config.contactSyncIntervalMs = longSetting(properties, "contact_sync_interval_ms", 600000L);
+        config.screenOffMinDelayMs = clampLong(
+                longSetting(properties, "screen_off_min_delay_ms", DEFAULT_SCREEN_OFF_MIN_DELAY_MS),
+                MIN_SCREEN_OFF_MIN_DELAY_MS,
+                MAX_SCREEN_OFF_MIN_DELAY_MS);        config.contactSyncIntervalMs = longSetting(properties, "contact_sync_interval_ms", 600000L);
         config.contactSyncLimit = (int) longSetting(properties, "contact_sync_limit", DEFAULT_CONTACT_SYNC_LIMIT);
         config.includeChatrooms = booleanSetting(properties, "contact_include_chatrooms", true);
         config.mediaUploadEnabled = booleanSetting(properties, "media_upload_enabled", false);
@@ -365,6 +377,7 @@ public final class BridgeConfig {
                 + " apiKey=" + (Strings.isBlank(config.apiKey) ? "<empty>" : "<set>")
                 + " pollIntervalMs=" + config.pollIntervalMs
                 + " outboxWebSocketEnabled=" + config.outboxWebSocketEnabled
+                + " screenOffMinDelayMs=" + config.screenOffMinDelayMs
                 + " includeChatrooms=" + config.includeChatrooms);
     }
 
@@ -407,6 +420,10 @@ public final class BridgeConfig {
     private static long nonNegativeLongSetting(Properties properties, String name, long fallback) {
         long value = longSetting(properties, name, fallback);
         return value >= 0L ? value : fallback;
+    }
+
+    private static long clampLong(long value, long minimum, long maximum) {
+        return Math.max(minimum, Math.min(maximum, value));
     }
 
     private static int nonNegativeIntSetting(Properties properties, String name, int fallback) {

@@ -90,9 +90,7 @@ The verified kernel bindings cover WeChat 8.0.74 and 8.0.78 APK definitions;
 are separate from the local test results.
 
 This prevents new cross-account attribution; it does not guess or rewrite past
-owners. The 61538E backup-scoped dry-run recovery remains separate. The 16 audited
-61538C conflict candidates require source verification and consistent event-key
-handling before any historical repair.
+owners. Historical conflicts need separate verification before any repair.
 
 ## Reproducible checks
 

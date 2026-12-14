@@ -92,6 +92,7 @@ func TestMultiPhoneTakeoverMySQLIntegration(t *testing.T) {
 	}
 
 	a := phone("a", "wxid_A", 3)
+	approveMySQLFixture(t, ctx, first, s1, device, a)
 	if _, err := s1.RegisterModule(ctx, a); err != nil {
 		t.Fatal(err)
 	}
@@ -110,6 +111,7 @@ func TestMultiPhoneTakeoverMySQLIntegration(t *testing.T) {
 	}
 
 	b := phone("b", "wxid_A", 1)
+	approveMySQLFixture(t, ctx, first, s1, device, b)
 	if _, err := s2.RegisterModule(ctx, b); !errors.Is(err, bridge.ErrDeviceStandby) {
 		t.Fatalf("standby: %v", err)
 	}

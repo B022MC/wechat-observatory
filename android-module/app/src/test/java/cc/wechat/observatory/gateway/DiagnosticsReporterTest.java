@@ -40,7 +40,7 @@ public class DiagnosticsReporterTest {
     private static DiagnosticsReporter.Report report(String stage, String message) {
         DiagnosticsReporter.Report report = new DiagnosticsReporter.Report();
         report.apiKey = "m-key";
-        report.device = "61538M";
+        report.device = "demo-M";
         report.stage = stage;
         report.message = message;
         report.moduleVersion = "0.1.9-diagnostics/10";
@@ -92,7 +92,7 @@ public class DiagnosticsReporterTest {
             huge.append('x');
         }
         String body = DiagnosticsReporter.body(report("register", "bridge returned HTTP 400: {\"code\":\"a\"}\nnext" + huge));
-        assertTrue(body.startsWith("{\"api_key\":\"m-key\",\"device\":\"61538M\",\"wxid\":\"\",\"stage\":\"register\","));
+        assertTrue(body.startsWith("{\"api_key\":\"m-key\",\"device\":\"demo-M\",\"wxid\":\"\",\"stage\":\"register\","));
         assertTrue(body.contains("\\\"code\\\":\\\"a\\\"}\\nnext"));
         assertFalse(body.contains("\n"));
         int start = body.indexOf("\"message\":\"") + "\"message\":\"".length();

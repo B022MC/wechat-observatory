@@ -24,6 +24,9 @@ public final class BridgeConfigProvider extends ContentProvider {
             "poll_interval_ms",
             "poll_limit",
             "outbox_websocket_enabled",
+            // Without this key the settings screen cannot save it and the WeChat
+            // process cannot read it, so v17's screen-off floor never took effect.
+            "screen_off_min_delay_ms",
             "contact_sync_interval_ms",
             "contact_sync_limit",
             "contact_include_chatrooms",

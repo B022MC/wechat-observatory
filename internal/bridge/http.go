@@ -50,6 +50,11 @@ func (s *HTTPServer) Handler() http.Handler {
 	mux.HandleFunc("POST /api/api-keys/", s.requireAdmin(s.updateAPIKeyState))
 	mux.HandleFunc("DELETE /api/api-keys/", s.requireAdmin(s.deleteAPIKey))
 	mux.HandleFunc("POST /internal/api-key/introspect", s.requireAdmin(s.introspectAPIKey))
+	mux.HandleFunc("/internal/wechat/admission/coverage", s.trustedAdmission(s.admissionCoverage))
+	mux.HandleFunc("GET /internal/wechat/devices/{device}", s.trustedAdmission(s.admissionDevice))
+	mux.HandleFunc("POST /internal/wechat/devices/{device}/policy", s.trustedAdmission(s.admissionPolicy))
+	mux.HandleFunc("POST /internal/wechat/devices/{device}/approvals", s.trustedAdmission(s.admissionApproval))
+	mux.HandleFunc("POST /internal/wechat/devices/{device}/switch", s.trustedAdmission(s.admissionSwitch))
 	mux.HandleFunc("GET /api/events", s.requireAdmin(s.events))
 	mux.HandleFunc("GET /api/stored-events", s.requireAdmin(s.storedEvents))
 	mux.HandleFunc("GET /api/messages", s.requireAdmin(s.messages))
@@ -296,14 +301,15 @@ func (s *HTTPServer) messages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	filter := MessageFilter{
-		Device:     strings.TrimSpace(r.URL.Query().Get("device")),
-		WxID:       strings.TrimSpace(r.URL.Query().Get("wxid")),
-		OwnerWxID:  strings.TrimSpace(r.URL.Query().Get("owner_wxid")),
-		ChatID:     strings.TrimSpace(r.URL.Query().Get("chat_id")),
-		ChatKind:   strings.TrimSpace(r.URL.Query().Get("chat_kind")),
-		AfterID:    afterID,
-		AfterIDSet: strings.TrimSpace(r.URL.Query().Get("after_id")) != "",
-		Limit:      queryLimit(r, 100),
+		IncludeQueueACK: r.URL.Query().Get("include_queue_ack") == "1",
+		Device:          strings.TrimSpace(r.URL.Query().Get("device")),
+		WxID:            strings.TrimSpace(r.URL.Query().Get("wxid")),
+		OwnerWxID:       strings.TrimSpace(r.URL.Query().Get("owner_wxid")),
+		ChatID:          strings.TrimSpace(r.URL.Query().Get("chat_id")),
+		ChatKind:        strings.TrimSpace(r.URL.Query().Get("chat_kind")),
+		AfterID:         afterID,
+		AfterIDSet:      strings.TrimSpace(r.URL.Query().Get("after_id")) != "",
+		Limit:           queryLimit(r, 100),
 	}
 	if filter.OwnerWxID == "" && filter.Device != "" {
 		filter.OwnerWxID = s.service.deviceWxID(r.Context(), filter.Device)
@@ -523,13 +529,14 @@ func (s *HTTPServer) sendText(w http.ResponseWriter, r *http.Request) {
 	}
 	outboxID, err := s.service.SendText(r.Context(), req)
 	if err != nil {
-		writeError(w, moduleErrorStatus(err), "send_failed", err.Error())
+		writeModuleError(w, err, "send_failed")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "outbox_id": outboxID})
 }
 
 func (s *HTTPServer) registerModule(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
 	var req ModuleRegistrationRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
@@ -548,8 +555,10 @@ func (s *HTTPServer) registerModule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		s.recordRegisterFailure(r, req, err)
-		writeError(w, moduleErrorStatus(err), "register_failed", err.Error())
+		if _, _, admission := admissionError(err); !admission {
+			s.recordRegisterFailure(r, req, err)
+		}
+		writeModuleError(w, err, "register_failed")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "result": result})
@@ -563,7 +572,7 @@ func (s *HTTPServer) recordContacts(w http.ResponseWriter, r *http.Request) {
 	}
 	count, err := s.service.RecordModuleContacts(r.Context(), req)
 	if err != nil {
-		writeError(w, moduleErrorStatus(err), "contacts_failed", err.Error())
+		writeModuleError(w, err, "contacts_failed")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "count": count})
@@ -577,7 +586,7 @@ func (s *HTTPServer) pollOutbox(w http.ResponseWriter, r *http.Request) {
 	}
 	items, err := s.service.PollOutbox(r.Context(), req)
 	if err != nil {
-		writeError(w, moduleErrorStatus(err), "poll_failed", err.Error())
+		writeModuleError(w, err, "poll_failed")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "items": items})
@@ -591,7 +600,7 @@ func (s *HTTPServer) ackOutbox(w http.ResponseWriter, r *http.Request) {
 	}
 	items, err := s.service.AckOutbox(r.Context(), req)
 	if err != nil {
-		writeError(w, moduleErrorStatus(err), "ack_failed", err.Error())
+		writeModuleError(w, err, "ack_failed")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "items": items})
@@ -616,7 +625,11 @@ func (s *HTTPServer) ingestMessageFrom(provider string) http.HandlerFunc {
 			if errors.As(err, &persistenceError) {
 				status = http.StatusServiceUnavailable
 			}
-			writeError(w, status, "ingest_failed", err.Error())
+			if _, _, admission := admissionError(err); admission {
+				writeModuleError(w, err, "ingest_failed")
+			} else {
+				writeError(w, status, "ingest_failed", err.Error())
+			}
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "result": result})
@@ -693,8 +706,15 @@ func writeSSEID(w http.ResponseWriter, id int64, event string, payload any) {
 }
 
 func moduleErrorStatus(err error) int {
+	if status, _, ok := admissionError(err); ok {
+		return status
+	}
 	if errors.Is(err, ErrAccountSession) || errors.Is(err, ErrDeviceStandby) {
 		return http.StatusConflict
+	}
+	var persistenceError *AckPersistenceError
+	if errors.As(err, &persistenceError) {
+		return http.StatusServiceUnavailable
 	}
 	return http.StatusBadRequest
 }
