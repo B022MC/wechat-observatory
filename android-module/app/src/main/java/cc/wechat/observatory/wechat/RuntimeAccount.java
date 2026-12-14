@@ -60,9 +60,11 @@ public final class RuntimeAccount {
     public synchronized void resetMessageWatermark() {
         lastMessageId = 0L;
         watermarkReady = false;
+        replayGuard.fence();
     }
 
     public synchronized void advanceWatermark(long id) {
+        if (id > lastMessageId) replayGuard.advanced(id);
         lastMessageId = Math.max(lastMessageId, id);
         watermarkReady = true;
     }

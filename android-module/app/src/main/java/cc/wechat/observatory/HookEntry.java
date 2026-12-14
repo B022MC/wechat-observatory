@@ -55,6 +55,7 @@ import javax.net.ssl.SSLSocketFactory;
 
 import cc.wechat.observatory.config.BridgeConfig;
 import cc.wechat.observatory.gateway.GatewayEndpoint;
+import cc.wechat.observatory.gateway.AckRecovery;
 import cc.wechat.observatory.gateway.OutboxReceipts;
 import cc.wechat.observatory.gateway.WebSocketFrame;
 import cc.wechat.observatory.model.MessagePayload;
@@ -146,6 +147,7 @@ public final class HookEntry implements IXposedHookLoadPackage {
     private static volatile long LAST_OUTBOX_WAKE_LOCK_ERROR_AT;
     private static final AtomicBoolean OUTBOX_WATCHDOG_STARTED = new AtomicBoolean(false);
     private static final DeviceRole ROLE = new DeviceRole();
+    private static final AckRecovery COLD_ACKS = new AckRecovery();
     private static final ScreenAwarePacing SCREEN_PACING = new ScreenAwarePacing();
     private static final AtomicBoolean SCREEN_RECEIVER_REGISTERED = new AtomicBoolean(false);
     private static volatile HookTargets HOOK_TARGETS = HookTargets.defaults();
@@ -431,15 +433,16 @@ public final class HookEntry implements IXposedHookLoadPackage {
                     || !sourceAccount.ownsDatabase(databasePath(database))) {
                 return;
             }
-            if (!allowsHistoricalMessage(config, normalizedCreateTime)) {
+            if (!ensureRegistered(config)) {
                 return;
             }
-            if (!ensureRegistered(config)) {
+            if (!allowsHistoricalMessage(config, msgId == null ? 0L : msgId, normalizedCreateTime, false)) {
                 return;
             }
 
             MessagePayload payload = buildMessagePayload(config, talker, content, isSend, msgId, createTime, messageType, imgPath);
             post(config, payload);
+            if (msgId != null) sourceAccount.replayGuard.uploaded(msgId, normalizedCreateTime);
             // Only the ordered poll advances its watermark. A later successful
             // hook upload must not skip earlier rows awaiting a network retry.
         } catch (Throwable t) {
@@ -449,7 +452,7 @@ public final class HookEntry implements IXposedHookLoadPackage {
 
     private static void post(BridgeConfig config, MessagePayload payload) throws Exception {
         synchronized (ACCOUNT_UPLOAD_LOCK) {
-            if (!ensureRegistered(config)) {
+            if (!ensureRegistered(config) || !payload.accountSession.equals(config.runtimeAccount.session.id)) {
                 throw new IllegalStateException("Account changed or registration is pending");
             }
             JSONObject response = new JSONObject(postJson(config, "/webhook/lsposed/message", payload.toJson()));
@@ -577,6 +580,9 @@ public final class HookEntry implements IXposedHookLoadPackage {
                     WECHAT_READY = isWeChatReadyForSend(classLoader);
                     if (!WECHAT_READY) {
                         log("WeChat send stack not ready; skip outbox delivery");
+                        // Reconciliation does not need the native send adapter.
+                        AccountSession session = config.runtimeAccount.session;
+                        retryOutboxReceipt(config, session, openOutboxReceipts(config, session));
                     } else if (!config.outboxWebSocketEnabled) {
                         // A completed ACK releases the next queued item immediately.
                         noteOutboxStage("poll");
@@ -1248,6 +1254,15 @@ public final class HookEntry implements IXposedHookLoadPackage {
                 return false;
             }
             LAST_REGISTER_ATTEMPT_AT = now;
+            if (ROLE.state() == DeviceRole.State.UNKNOWN) {
+                // Registering the new generation retires the old lease. Never
+                // use that generation to acknowledge an old delivery instead.
+                AccountSession next = config.runtimeAccount.session;
+                boolean ready = COLD_ACKS.beforeRegistration(bridgeContext(), next, config.baseUrl,
+                        config.selfWxid, config.apiKey, config.runtimeAccount.directory,
+                        (device, original, ack) -> recoverAck(config, next, device, original, ack));
+                if (!ready || next != config.runtimeAccount.session || configChanged(config)) return false;
+            }
             return registerModule(config, key, takeover);
         }
     }
@@ -1289,6 +1304,7 @@ public final class HookEntry implements IXposedHookLoadPackage {
                 // This session can never be accepted again (older generation, revoked
                 // credential or reused identity). A fresh generation recovers.
                 runtimeAccount.session = AccountSession.allocate(bridgeContext());
+                runtimeAccount.resetMessageWatermark();
                 REGISTERED_KEY = "";
                 LAST_REGISTER_PROBLEM = "account session rejected by server; allocated a new session";
                 log(LAST_REGISTER_PROBLEM);
@@ -1563,7 +1579,7 @@ public final class HookEntry implements IXposedHookLoadPackage {
                 int type = intColumn(cursor, 5);
                 String imgPath = hasMediaHint ? stringColumn(cursor, 6) : "";
                 if (!shouldReportMessage(talker, content, type)
-                        || !allowsHistoricalMessage(config, createTime)) {
+                        || !allowsHistoricalMessage(config, msgId, createTime, true)) {
                     account.advanceWatermark(msgId);
                     continue;
                 }
@@ -2485,17 +2501,24 @@ public final class HookEntry implements IXposedHookLoadPackage {
         if (ackItems.length() == 0) {
             return false;
         }
-        return postOutboxAck(config, session, receipts, ackItems);
+        boolean accepted = postOutboxAck(config, session, receipts, ackItems);
+        // A busy queue must not starve older, unacknowledged sends.
+        if (accepted) retryOutboxReceipt(config, session, receipts);
+        return accepted;
     }
 
     private static boolean retryOutboxReceipt(BridgeConfig config, AccountSession session, OutboxReceipts receipts) throws Exception {
         OutboxReceipts.ExactReceipt retry = receipts.takeRetry();
-        if (retry == null) return false;
+        if (retry == null || configChanged(config)) return false;
+        return postOutboxAck(config, session, receipts, exactAck(retry));
+    }
+
+    private static JSONArray exactAck(OutboxReceipts.ExactReceipt retry) throws Exception {
         JSONObject ack = new JSONObject();
         ack.put("id", retry.taskId);
         ack.put("status", "sent");
         ack.put("chat_record_id", retry.recordId);
-        return postOutboxAck(config, session, receipts, new JSONArray().put(ack));
+        return new JSONArray().put(ack);
     }
 
     private static boolean postOutboxAck(BridgeConfig config, AccountSession session, OutboxReceipts receipts,
@@ -2503,23 +2526,52 @@ public final class HookEntry implements IXposedHookLoadPackage {
         if (CURRENT_ACCOUNT != config.runtimeAccount || config.runtimeAccount.session != session) {
             throw new IllegalStateException("Outbox ACK session changed");
         }
-        JSONObject ackBody = new JSONObject();
-        ackBody.put("api_key", config.apiKey);
-        ackBody.put("device", config.device);
-        ackBody.put("wxid", config.selfWxid);
-        ackBody.put("account_session", session.id);
-        ackBody.put("items", ackItems);
+        JSONObject ackBody = ackBody(config, config.device, session.id, ackItems);
         long started = System.currentTimeMillis();
         String ackResponse = postJson(config, "/module/outbox/ack", ackBody.toString());
         logSlowOutboxStage("ack", ackItems.getJSONObject(0).optLong("id", 0), started);
         return confirmOutboxReceipts(new JSONObject(ackResponse), config, receipts);
     }
 
+    private static JSONObject ackBody(BridgeConfig config, String device, String session, JSONArray items) throws Exception {
+        return new JSONObject().put("api_key", config.apiKey).put("device", device)
+                .put("wxid", config.selfWxid).put("account_session", session).put("items", items);
+    }
+
+    private static AckRecovery.Result recoverAck(BridgeConfig config, AccountSession next, String device,
+                                                  String original, OutboxReceipts.ExactReceipt retry) {
+        try {
+            if (ROLE.state() != DeviceRole.State.UNKNOWN || config.runtimeAccount.session != next
+                    || configChanged(config)) return AckRecovery.Result.RETRY;
+            String body = ackBody(config, device, original, exactAck(retry)).toString();
+            String path = "/module/outbox/ack";
+            String response = GatewayEndpoint.parse(config.baseUrl).isTls()
+                    ? postJsonOnce(config, path, body) : postJsonSocket(config, path, body);
+            JSONObject result = new JSONObject(response);
+            if (!result.optBoolean("ok")) return AckRecovery.Result.RETRY;
+            JSONArray items = result.optJSONArray("items");
+            JSONObject row = items != null && items.length() == 1 ? items.optJSONObject(0) : null;
+            if (row != null && retry.matches(device, config.selfWxid, row.optString("device"),
+                    row.optString("owner_wxid"), row.optString("status"), row.optString("id"),
+                    row.optString("chat_record_id"))) return AckRecovery.Result.CONFIRMED;
+            return AckRecovery.Result.UNPROVEN;
+        } catch (Exception e) {
+            // Do not log or report response bodies, session identifiers or credentials.
+            String reason = String.valueOf(e.getMessage());
+            if (reason.startsWith("bridge returned HTTP 401:") || reason.startsWith("bridge returned HTTP 403:")
+                    || reason.startsWith("bridge returned HTTP 409:") || reason.startsWith("bridge returned HTTP 426:")) {
+                return AckRecovery.Result.RETIRED;
+            }
+            return AckRecovery.Result.RETRY;
+        }
+    }
+
     private static OutboxReceipts openOutboxReceipts(BridgeConfig config, AccountSession session) {
         if (CURRENT_ACCOUNT != config.runtimeAccount || config.runtimeAccount.session != session) {
             throw new IllegalStateException("Outbox receipt session changed");
         }
-        return OutboxReceipts.open(bridgeContext(), session, config.baseUrl, config.device, config.selfWxid);
+        return OutboxReceipts.open(bridgeContext(), session, config.baseUrl, config.device, config.selfWxid,
+                config.apiKey, config.runtimeAccount.directory);
     }
 
     private static boolean confirmOutboxReceipts(JSONObject response, BridgeConfig config, OutboxReceipts receipts) {
@@ -2560,6 +2612,7 @@ public final class HookEntry implements IXposedHookLoadPackage {
     private static void websocketLoop(BridgeConfig config, ClassLoader classLoader) throws Exception {
         AccountSession session = config.runtimeAccount.session;
         OutboxReceipts receipts = null;
+        long waitingAckSince = 0L;
         GatewayEndpoint endpoint = GatewayEndpoint.parse(config.baseUrl);
         String host = endpoint.host();
         String hostHeader = endpoint.hostHeader();
@@ -2600,6 +2653,15 @@ public final class HookEntry implements IXposedHookLoadPackage {
                 }
                 if (frame.opcode == 0x9) {
                     writeWebSocketFrame(output, 0xA, frame.payload);
+                    // An unsolicited socket ACK could release a different
+                    // in-flight lease. Reconcile old receipts over HTTP only.
+                    if (receipts != null && "ping".equals(new String(frame.payload, StandardCharsets.UTF_8))) {
+                        if (waitingAckSince == 0L) {
+                            retryOutboxReceipt(config, session, receipts);
+                        } else if (android.os.SystemClock.elapsedRealtime() - waitingAckSince >= 5000L) {
+                            return; // close the stuck stream before HTTP fallback
+                        }
+                    }
                     continue;
                 }
                 if (frame.opcode == 0xA) {
@@ -2616,19 +2678,12 @@ public final class HookEntry implements IXposedHookLoadPackage {
                     if (receipts == null) receipts = openOutboxReceipts(config, session);
                     JSONArray ackItems = handleOutboxItems(items, classLoader, config, session, receipts);
                     if (ackItems.length() > 0) {
-                        JSONObject ackBody = new JSONObject();
-                        ackBody.put("type", "ack");
-                        JSONObject ack = new JSONObject();
-                        ack.put("api_key", config.apiKey);
-                        ack.put("device", config.device);
-                        ack.put("wxid", config.selfWxid);
-                        ack.put("account_session", session.id);
-                        ack.put("items", ackItems);
-                        ackBody.put("ack", ack);
-                        writeWebSocketText(output, ackBody.toString());
+                        writeSocketAck(output, config, session, ackItems);
+                        waitingAckSince = android.os.SystemClock.elapsedRealtime();
                     }
                 } else if ("ack".equals(type) && receipts != null) {
-                    confirmOutboxReceipts(root, config, receipts);
+                    if (!confirmOutboxReceipts(root, config, receipts)) return;
+                    waitingAckSince = 0L;
                 } else if ("ready".equals(type) && root.optBoolean("ok")) {
                     log("outbox websocket ready");
                     receipts = openOutboxReceipts(config, session);
@@ -2640,9 +2695,19 @@ public final class HookEntry implements IXposedHookLoadPackage {
                         FORCE_REREGISTER = true;
                         return;
                     }
+                    if (waitingAckSince != 0L) return;
                 }
             }
         }
+    }
+
+    private static void writeSocketAck(OutputStream output, BridgeConfig config, AccountSession session,
+                                       JSONArray items) throws Exception {
+        if (CURRENT_ACCOUNT != config.runtimeAccount || config.runtimeAccount.session != session) {
+            throw new IllegalStateException("Outbox ACK session changed");
+        }
+        JSONObject ack = ackBody(config, config.device, session.id, items);
+        writeWebSocketText(output, new JSONObject().put("type", "ack").put("ack", ack).toString());
     }
 
     private static boolean configChanged(BridgeConfig config) {
@@ -3672,6 +3737,7 @@ public final class HookEntry implements IXposedHookLoadPackage {
         connection.setConnectTimeout(5000);
         connection.setReadTimeout(5000);
         connection.setRequestMethod("POST");
+        if ("/module/outbox/ack".equals(path)) connection.setInstanceFollowRedirects(false);
         connection.setDoOutput(true);
         connection.setRequestProperty("Content-Type", "application/json; charset=utf-8");
         connection.setRequestProperty("Connection", "close");
@@ -3724,12 +3790,9 @@ public final class HookEntry implements IXposedHookLoadPackage {
         return createTime > 10_000_000_000L ? createTime / 1000L : createTime;
     }
 
-    private static boolean allowsHistoricalMessage(BridgeConfig config, long createTimeSeconds) {
-        if (config.runtimeAccount.replayGuard.allows(
-                System.currentTimeMillis(),
-                createTimeSeconds,
-                config.staleMessageGraceMs,
-                config.staleMessageReplayLimit)) {
+    private static boolean allowsHistoricalMessage(BridgeConfig config, long msgId, long createTimeSeconds, boolean ordered) {
+        if (config.runtimeAccount.replayGuard.allowsRow(msgId, createTimeSeconds, System.currentTimeMillis(),
+                config.staleMessageGraceMs, config.staleMessageReplayLimit, ordered)) {
             return true;
         }
         if (!config.runtimeAccount.replayLimitLogged) {

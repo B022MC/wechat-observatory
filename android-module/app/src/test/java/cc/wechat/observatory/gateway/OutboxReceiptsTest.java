@@ -144,6 +144,173 @@ public class OutboxReceiptsTest {
         assertNull(reconnected.takeRetry());
     }
 
+    private static ReceiptSeal testSeal() throws Exception {
+        javax.crypto.SecretKey key = javax.crypto.KeyGenerator.getInstance("AES").generateKey();
+        return new ReceiptSeal(create -> key);
+    }
+
+    private OutboxReceipts armed(ReceiptSeal seal) {
+        OutboxReceipts journal = open(a, "owner-a");
+        AckRecovery.arm(prefs(), a, "endpoint", "device", "owner-a", "mock-key", "db-a", seal);
+        return journal;
+    }
+
+    private boolean resume(AckRecovery recovery, long generation, ReceiptSeal seal, AckRecovery.Sender sender) {
+        return recovery.recover(prefs(), new AccountSession(a.instanceId, "fresh-" + generation, generation),
+                "endpoint", "owner-a", "mock-key", "db-a", seal, sender);
+    }
+
+    @Test public void twoRestartsAfterLostResponseSubmitOnlyTheOriginalAck() throws Exception {
+        ReceiptSeal seal = testSeal();
+        OutboxReceipts q = armed(seal);
+        q.deliver(19, send);
+        q.deliver(20, send);
+        q.deliver(21, () -> SendResult.sent(0));
+        q.deliver(22, () -> SendResult.failed(42, "not sent"));
+        assertThrows(IOException.class, () -> q.deliver(23, () -> { throw new IOException(); }));
+        for (String value : new String[]{a.id, a.instanceId, "device", "owner-a", "mock-key", "db-a", "not sent"}) {
+            assertFalse(disk.toString().contains(value));
+        }
+        AtomicInteger calls = new AtomicInteger();
+        AckRecovery.Sender transport = (device, token, ack) -> {
+            assertEquals("device", device);
+            assertEquals(a.id, token);
+            assertEquals(ack.taskId + 82, ack.recordId);
+            assertFalse(Thread.holdsLock(OutboxReceipts.LOCK));
+            return calls.incrementAndGet() == 1 ? AckRecovery.Result.RETRY : AckRecovery.Result.CONFIRMED;
+        };
+        assertFalse(resume(new AckRecovery(), 2, seal, transport));
+        assertTrue(resume(new AckRecovery(), 3, seal, transport));
+        assertTrue(resume(new AckRecovery(), 3, seal, transport));
+        assertEquals(3, calls.get());
+        assertEquals(2, sends.get());
+        assertTrue(q.pending().isEmpty());
+        assertEquals("?", disk.get("task:23"));
+        assertEquals("s:0", disk.get("task:21"));
+        assertEquals("f:42", disk.get("task:22"));
+    }
+
+    @Test public void unverifiedOrRetiredIsNotAConfirmationAndNeverCrossesOwner() throws Exception {
+        ReceiptSeal seal = testSeal();
+        OutboxReceipts q = armed(seal);
+        q.deliver(1, send);
+        q.deliver(2, send);
+        assertTrue(resume(new AckRecovery(), 2, seal, (device, token, ack) -> {
+            assertTrue(ack.matches(device, "owner-a", "device", "owner-a", "sent", "1", "101"));
+            assertFalse(ack.matches(device, "owner-a", "other", "owner-a", "sent", "1", "101"));
+            assertFalse(ack.matches(device, "owner-a", "device", "owner-b", "sent", "1", "101"));
+            assertFalse(ack.matches(device, "owner-a", "device", "owner-a", "failed", "1", "101"));
+            assertFalse(ack.matches(device, "owner-a", "device", "owner-a", "sent", "2", "101"));
+            assertFalse(ack.matches(device, "owner-a", "device", "owner-a", "sent", "1", "102"));
+            return AckRecovery.Result.RETIRED;
+        }));
+        assertEquals(2, q.pending().size());
+        assertTrue(resume(new AckRecovery(), 2, seal, (d, token, ack) -> { throw new AssertionError("retired"); }));
+        assertEquals(2, q.pending().size());
+        open(new AccountSession(a.instanceId, "other-login", 3), "owner-b");
+        assertTrue(disk.get("retired").toString().contains(";1=s:101"));
+        assertFalse(disk.containsKey("ack.seal"));
+        assertTrue(resume(new AckRecovery(), 4, seal, (d, token, ack) -> { throw new AssertionError("ABA"); }));
+        assertEquals(2, sends.get());
+    }
+
+    @Test public void legacyMissingKeyTamperOrDifferentScopeNeverPosts() throws Exception {
+        ReceiptSeal seal = testSeal();
+        AckRecovery.Sender reject = (d, token, ack) -> { throw new AssertionError("cross-scope ACK"); };
+        open(a, "owner-a").deliver(3, send);
+        assertTrue(resume(new AckRecovery(), 2, seal, reject)); // pre-upgrade evidence
+        armed(seal);
+        String[] fields = {a.instanceId, "endpoint", "owner-a", "mock-key", "db-a"};
+        for (int i = 0; i < fields.length; i++) {
+            String[] tuple = fields.clone();
+            tuple[i] = "different";
+            assertTrue(new AckRecovery().recover(prefs(), new AccountSession(tuple[0], "fresh", 2),
+                    tuple[1], tuple[2], tuple[3], tuple[4], seal, reject));
+        }
+        assertTrue(resume(new AckRecovery(), 3, seal, reject)); // skipped generation
+        assertTrue(resume(new AckRecovery(), 2, testSeal(), reject));
+        String original = (String) disk.get("ack.seal");
+        disk.put("ack.seal", (original.startsWith("0") ? "1" : "0") + original.substring(1));
+        assertTrue(resume(new AckRecovery(), 2, seal, reject));
+        assertEquals(1, sends.get());
+    }
+
+    @Test public void noKeystoreDoesNotSaveCleartextOrDisableSameSessionDedupe() throws Exception {
+        ReceiptSeal unavailable = new ReceiptSeal(create -> { throw new IOException("no key"); });
+        OutboxReceipts q = armed(unavailable);
+        assertEquals(101, q.deliver(9, send).chatRecordId);
+        assertEquals(101, open(a, "owner-a").deliver(9, send).chatRecordId);
+        assertTrue(resume(new AckRecovery(), 2, unavailable, (d, s, ack) -> { throw new AssertionError(); }));
+        assertFalse(disk.toString().contains(a.id));
+        assertFalse(disk.toString().contains("mock-key"));
+        assertEquals(1, sends.get());
+    }
+
+    @Test public void unprovenReplyDoesNotClaimSuccessOrBlockAnIndependentAck() throws Exception {
+        ReceiptSeal seal = testSeal();
+        OutboxReceipts q = armed(seal);
+        q.deliver(1, send);
+        q.deliver(2, send);
+        assertTrue(resume(new AckRecovery(), 2, seal, (d, token, ack) -> ack.taskId == 1
+                ? AckRecovery.Result.UNPROVEN : AckRecovery.Result.CONFIRMED));
+        assertEquals(1, q.pending().size());
+        assertEquals(1, q.pending().get(0).taskId);
+        assertEquals(2, sends.get());
+    }
+
+    @Test public void boundedRecoveryDoesNotLoseTheRestOfTheBatch() throws Exception {
+        ReceiptSeal seal = testSeal();
+        OutboxReceipts q = armed(seal);
+        for (long id = 1; id <= 5; id++) q.deliver(id, send);
+        AckRecovery retry = new AckRecovery();
+        AckRecovery.Sender ok = (d, token, ack) -> AckRecovery.Result.CONFIRMED;
+        assertFalse(resume(retry, 2, seal, ok));
+        assertEquals(1, q.pending().size());
+        assertTrue(resume(retry, 2, seal, ok));
+        assertTrue(q.pending().isEmpty());
+        assertEquals(5, sends.get());
+    }
+
+    @Test public void persistentTransportFailureDoesNotBlockRegistrationForever() throws Exception {
+        ReceiptSeal seal = testSeal();
+        OutboxReceipts q = armed(seal);
+        q.deliver(1, send);
+        AckRecovery retry = new AckRecovery();
+        AckRecovery.Sender offline = (d, token, ack) -> AckRecovery.Result.RETRY;
+        assertFalse(resume(retry, 2, seal, offline));
+        assertFalse(resume(retry, 2, seal, offline));
+        assertTrue(resume(retry, 2, seal, offline));
+        assertEquals(1, q.pending().size());
+        assertEquals(1, sends.get());
+    }
+
+    @Test public void pendingBatchRetriesFairlyUntilEachExactAckSurvivesReopen() throws Exception {
+        OutboxReceipts q = open(a, "owner-a");
+        q.deliver(17, send);
+        q.deliver(18, send);
+        assertEquals(17, q.takeRetry(1000L).taskId);
+        assertEquals(18, open(a, "owner-a").takeRetry(1001L).taskId);
+        assertNull(q.takeRetry(1200L));
+        assertEquals(17, q.takeRetry(32000L).taskId);
+        assertFalse(q.confirmed(17, "sent", 102));
+        assertTrue(q.confirmed(18, "sent", 102));
+        assertEquals(17, open(a, "owner-a").takeRetry(65000L).taskId);
+        assertEquals(101, q.deliver(17, send).chatRecordId);
+        assertTrue(q.confirmed(17, "sent", 101));
+        assertNull(q.takeRetry(120000L));
+        assertEquals(2, sends.get());
+    }
+
+    @Test public void failedAckCommitLeavesReceiptRetryable() throws Exception {
+        OutboxReceipts q = open(a, "owner-a");
+        q.deliver(5, send);
+        rejectWrite = true;
+        assertThrows(IllegalStateException.class, () -> q.confirmed(5, "sent", 101));
+        rejectWrite = false;
+        assertEquals(5, open(a, "owner-a").takeRetry().taskId);
+        assertEquals(1, sends.get());
+    }
+
     private OutboxReceipts open(AccountSession session, String owner) {
         return new OutboxReceipts(prefs(), session, "endpoint", "device", owner);
     }
@@ -152,6 +319,7 @@ public class OutboxReceiptsTest {
         return (SharedPreferences) Proxy.newProxyInstance(getClass().getClassLoader(),
                 new Class<?>[]{SharedPreferences.class}, (proxy, method, args) -> {
                     switch (method.getName()) {
+                        case "getAll": return new HashMap<>(disk);
                         case "getString": case "getLong": return disk.getOrDefault(args[0], args[1]);
                         case "edit": return editor();
                         default: throw new AssertionError(method.getName());

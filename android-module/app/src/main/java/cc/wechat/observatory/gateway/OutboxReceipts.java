@@ -5,25 +5,37 @@ import android.content.SharedPreferences;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.Callable;
 import cc.wechat.observatory.wechat.AccountSession;
 import cc.wechat.observatory.wechat.SendResult;
 
 /** Local evidence of outbox side effects for one registered account session. */
 public final class OutboxReceipts {
-    private static final Object LOCK = new Object();
+    static final Object LOCK = new Object();
     private static final String STARTED = "?";
-    private static final String RETRY = "retry";
+    private static final long RETRY_DELAY_MS = 30_000L;
     private static final int CONFIRMED_SLOTS = 32;
     private final SharedPreferences prefs;
     private final String binding;
     private final long generation;
 
-    public static OutboxReceipts open(Context context, AccountSession session, String endpoint,
-                                      String device, String owner) {
+    static SharedPreferences storage(Context context) {
         if (context == null) throw new IllegalStateException("Receipt storage unavailable");
-        return new OutboxReceipts(context.getSharedPreferences("observatory_outbox_receipts", Context.MODE_PRIVATE),
-                session, endpoint, device, owner);
+        return context.getSharedPreferences("observatory_outbox_receipts", Context.MODE_PRIVATE);
+    }
+
+    public static OutboxReceipts open(Context context, AccountSession session, String endpoint,
+                                      String device, String owner, String apiKey, String directory) {
+        SharedPreferences prefs = storage(context);
+        synchronized (LOCK) {
+            OutboxReceipts receipts = new OutboxReceipts(prefs, session, endpoint, device, owner);
+            AckRecovery.arm(prefs, session, endpoint, device, owner, apiKey, directory, ReceiptSeal.ANDROID);
+            return receipts;
+        }
     }
 
     OutboxReceipts(SharedPreferences prefs, AccountSession session, String endpoint, String device, String owner) {
@@ -33,11 +45,31 @@ public final class OutboxReceipts {
         synchronized (LOCK) {
             long previous = prefs.getLong("generation", 0);
             if (previous < generation) {
-                // A new registered binding cancels the old leases on the server.
-                commit(prefs.edit().clear().putLong("generation", generation).putString("binding", binding));
+                // The old lease cannot be sent under a new binding. Keep one
+                // review-only snapshot, never a replayable token or message.
+                String review = priorEvidence(prefs, previous);
+                SharedPreferences.Editor next = prefs.edit().clear().putLong("generation", generation)
+                        .putString("binding", binding);
+                if (!review.isEmpty()) next.putString("retired", review);
+                commit(next);
             }
             requireBinding();
         }
+    }
+
+    private static String priorEvidence(SharedPreferences prefs, long generation) {
+        StringBuilder rows = new StringBuilder();
+        if (generation > 0) {
+            for (Map.Entry<String, ?> entry : prefs.getAll().entrySet()) {
+                String key = entry.getKey();
+                if (!key.startsWith("task:")) continue;
+                String value = String.valueOf(entry.getValue());
+                if (key.matches("task:[1-9][0-9]{0,18}") && (STARTED.equals(value) || value.matches("[sf]:[0-9]{1,19}"))) {
+                    rows.append(';').append(key.substring(5)).append('=').append(value);
+                }
+            }
+        }
+        return rows.length() == 0 ? prefs.getString("retired", "") : generation + rows.toString();
     }
 
     public SendResult deliver(long id, Callable<SendResult> send) throws Exception {
@@ -58,9 +90,7 @@ public final class OutboxReceipts {
         SendResult result = send.call();
         synchronized (LOCK) {
             requireBinding();
-            SharedPreferences.Editor edit = prefs.edit().putString(key, value(result.ok, result.chatRecordId));
-            if (result.ok && result.chatRecordId > 0 && prefs.getLong(RETRY, 0L) == 0) edit.putLong(RETRY, id);
-            commit(edit);
+            commit(prefs.edit().putString(key, value(result.ok, result.chatRecordId)));
         }
         return result;
     }
@@ -73,20 +103,59 @@ public final class OutboxReceipts {
             this.taskId = taskId;
             this.recordId = recordId;
         }
+
+        public boolean matches(String device, String owner, String receivedDevice, String receivedOwner,
+                               String status, String task, String record) {
+            return device.equals(receivedDevice) && owner.equals(receivedOwner) && "sent".equals(status)
+                    && Long.toString(taskId).equals(task) && Long.toString(recordId).equals(record);
+        }
     }
 
-    /** Offer one ACK-only retry on the next idle poll or stream reconnect. A failed retry
-     * leaves the original task journal intact for an actual server redelivery. */
+    /** Claim one due receipt without deleting it. A lost ACK must not require
+     * another lease. The per-task deadline keeps unconfirmed rows from spinning. */
     public ExactReceipt takeRetry() {
+        return takeRetry(System.currentTimeMillis());
+    }
+
+    ExactReceipt takeRetry(long now) {
         synchronized (LOCK) {
             requireBinding();
-            long id = prefs.getLong(RETRY, 0L);
-            if (id <= 0) return null;
-            String saved = prefs.getString("task:" + id, null);
-            commit(prefs.edit().remove(RETRY));
-            if (saved == null || !saved.startsWith("s:")) return null;
-            long recordId = restore(saved).chatRecordId;
-            return recordId > 0 ? new ExactReceipt(id, recordId) : null;
+            ExactReceipt next = null;
+            long earliest = Long.MAX_VALUE;
+            for (ExactReceipt row : pending()) {
+                long due = prefs.getLong("due:" + row.taskId, 0L);
+                if (due > now + RETRY_DELAY_MS) due = 0L; // wall clock moved back
+                if (due <= now && due < earliest) {
+                    earliest = due;
+                    next = row;
+                }
+            }
+            if (next != null) commit(prefs.edit().putLong("due:" + next.taskId, now + RETRY_DELAY_MS));
+            return next;
+        }
+    }
+
+    List<ExactReceipt> pending() {
+        synchronized (LOCK) {
+            requireBinding();
+            List<ExactReceipt> result = new ArrayList<>();
+            for (Map.Entry<String, ?> entry : prefs.getAll().entrySet()) {
+                String key = entry.getKey();
+                if (!key.startsWith("task:") || !(entry.getValue() instanceof String)) continue;
+                String saved = (String) entry.getValue();
+                if (!saved.startsWith("s:")) continue;
+                try {
+                    long id = Long.parseLong(key.substring(5));
+                    long record = Long.parseLong(saved.substring(2));
+                    if (id > 0 && record > 0 && key.equals("task:" + id) && saved.equals(value(true, record))) {
+                        result.add(new ExactReceipt(id, record));
+                    }
+                } catch (NumberFormatException ignored) {
+                    // Invalid or partial evidence is not proof of a sent message.
+                }
+            }
+            Collections.sort(result, (left, right) -> Long.compare(left.taskId, right.taskId));
+            return result;
         }
     }
 
@@ -100,8 +169,7 @@ public final class OutboxReceipts {
             if (!expected.equals(prefs.getString(key, null))) return recent.equals(prefs.getString(slot(id), ""));
             // Only a matching server result may evict the unconfirmed receipt.
             SharedPreferences.Editor edit = prefs.edit().remove(key).putString(slot(id), recent);
-            if (prefs.getLong(RETRY, 0L) == id) edit.remove(RETRY);
-            edit.apply();
+            commit(edit.remove("due:" + id));
             return true;
         }
     }
@@ -130,11 +198,11 @@ public final class OutboxReceipts {
         if (!sameBinding()) throw new IllegalStateException("Outbox receipt session changed");
     }
 
-    private static void commit(SharedPreferences.Editor editor) {
+    static void commit(SharedPreferences.Editor editor) {
         if (!editor.commit()) throw new IllegalStateException("Outbox receipt storage write failed");
     }
 
-    private static String bindingHash(String... fields) {
+    static String bindingHash(String... fields) {
         try {
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
             for (String field : fields) {
