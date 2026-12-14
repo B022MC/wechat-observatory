@@ -22,12 +22,14 @@ async function openChats(page: Page) {
     }
     return route.fulfill({ status: 404, json: {} });
   });
+  // Connect and the debounced refresh both load contacts. Only expose A on
+  // the second snapshot, so its visible history marks the end of startup.
+  await page.route((url) => url.pathname.endsWith("/module-contacts"),
+    (route) => route.fulfill({ json: { contacts: [] } }), { times: 1 });
   await page.goto("/");
   await page.getByRole("checkbox", { name: "实时流和轮询刷新" }).uncheck();
   await page.getByRole("button", { name: "连接刷新", exact: true }).click();
   await expect(page.getByText("initial A")).toBeVisible();
-  // Let the initial debounced contact refresh finish before holding requests.
-  await page.waitForLoadState("networkidle");
   const pending: Route[] = [];
   await page.route((url) => url.pathname.endsWith("/messages") && url.searchParams.has("chat_id"), (route) => {
     pending.push(route);
