@@ -68,8 +68,11 @@ func TestModuleContactSnapshotMySQLIntegration(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	registered := registerStorageFixture(t, ctx, store, device, ownerA)
+	rollback := registerStorageFixture(t, ctx, store, rollbackDevice, ownerA)
 
 	if err := store.RecordModuleContacts(ctx, bridge.ModuleContactSnapshotRequest{
+		APIKey: registered.APIKey, AccountSession: registered.AccountSession,
 		Device: device, WxID: ownerA, Complete: true,
 		Contacts: []bridge.ModuleContact{
 			{WxID: "keep", Nickname: "new"},
@@ -129,6 +132,7 @@ func TestModuleContactSnapshotMySQLIntegration(t *testing.T) {
 	}
 	rollbackContacts[500].WxID = strings.Repeat("x", 192)
 	if err := store.RecordModuleContacts(ctx, bridge.ModuleContactSnapshotRequest{
+		APIKey: rollback.APIKey, AccountSession: rollback.AccountSession,
 		Device: rollbackDevice, WxID: ownerA, Contacts: rollbackContacts,
 	}); err == nil {
 		t.Fatal("oversized second-batch contact should fail")

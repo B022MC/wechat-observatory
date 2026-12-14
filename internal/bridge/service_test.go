@@ -52,13 +52,14 @@ func TestIngestPublishesAndPersistsWithoutBusinessReply(t *testing.T) {
 	service := newTestService("", WithOutbox(outbox), WithPersistence(persistence))
 
 	result, err := service.Ingest(t.Context(), MessageEvent{
-		APIKey:    testAPIKey,
-		ID:        "101",
-		Device:    "phone-a",
-		From:      "wxid_friend",
-		To:        "wxid_self",
-		Text:      "ping",
-		Direction: DirectionRecv,
+		AccountSession: fixtureSession,
+		APIKey:         testAPIKey,
+		ID:             "101",
+		Device:         "phone-a",
+		From:           "wxid_friend",
+		To:             "wxid_self",
+		Text:           "ping",
+		Direction:      DirectionRecv,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -82,7 +83,8 @@ func TestIngestV2IdentityIsServerOwnedAndStableAcrossRetry(t *testing.T) {
 	service := newTestService("", WithPersistence(persistence))
 	service.cfg.EventIdentityV2Devices = map[string]struct{}{"phone-a": {}}
 	event := MessageEvent{
-		APIKey: testAPIKey, EventKey: "evt_v2_" + strings.Repeat("f", 64),
+		AccountSession: fixtureSession,
+		APIKey:         testAPIKey, EventKey: "evt_v2_" + strings.Repeat("f", 64),
 		ID: "882", EventID: 882, ChatRecordID: 882, Device: "forged-device",
 		From: "wxid_self", To: "filehelper", Text: "涓?9", Direction: DirectionSent,
 		MessageType: 1, CreateTime: 1_786_530_000,
@@ -123,7 +125,8 @@ func TestIngestV2RejectsMissingSourceTimeWithoutPersistenceOrPublish(t *testing.
 			service := newTestService("", WithPersistence(persistence))
 			service.cfg.EventIdentityV2Devices = map[string]struct{}{"phone-a": {}}
 			_, err := service.Ingest(t.Context(), MessageEvent{
-				APIKey: testAPIKey, ID: "882", Device: "phone-a", From: "wxid_friend", To: "wxid_self",
+				AccountSession: fixtureSession,
+				APIKey:         testAPIKey, ID: "882", Device: "phone-a", From: "wxid_friend", To: "wxid_self",
 				Text: "ping", Direction: DirectionRecv, CreateTime: createTime,
 			})
 			var validationError *IngestValidationError
@@ -143,7 +146,7 @@ func TestIngestV2RejectsMissingSourceTimeWithoutPersistenceOrPublish(t *testing.
 	service := newTestService("", WithPersistence(persistence))
 	service.cfg.EventIdentityV2Devices = map[string]struct{}{"phone-a": {}}
 	server := NewHTTPServer(service, "admin").Handler()
-	body := []byte(`{"api_key":"wechat-a-key","device":"phone-a","direction":"recv","from":"wxid_friend","to":"wxid_self","text":"ping","create_time":0}`)
+	body := []byte(`{"account_session":"fixture-session-00000001","api_key":"wechat-a-key","device":"phone-a","direction":"recv","from":"wxid_friend","to":"wxid_self","text":"ping","create_time":0}`)
 	recorder := httptest.NewRecorder()
 	server.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/webhook/lsposed/message", bytes.NewReader(body)))
 	if recorder.Code != http.StatusBadRequest {
@@ -158,7 +161,8 @@ func TestIngestLegacyPersistenceFailurePreservesExistingPublishContract(t *testi
 	persistence := &fakePersistence{inboundErr: errors.New("database unavailable")}
 	service := newTestService("", WithPersistence(persistence))
 	result, err := service.Ingest(t.Context(), MessageEvent{
-		APIKey: testAPIKey, ID: "101", Device: "phone-a", From: "wxid_friend", To: "wxid_self",
+		AccountSession: fixtureSession,
+		APIKey:         testAPIKey, ID: "101", Device: "phone-a", From: "wxid_friend", To: "wxid_self",
 		Text: "ping", Direction: DirectionRecv, CreateTime: 1_786_530_000,
 	})
 	if err != nil || result == nil || !result.Published || result.PersistenceError != "database unavailable" {
@@ -169,7 +173,7 @@ func TestIngestLegacyPersistenceFailurePreservesExistingPublishContract(t *testi
 	}
 
 	server := NewHTTPServer(service, "admin").Handler()
-	body := []byte(`{"api_key":"wechat-a-key","device":"phone-a","direction":"recv","from":"wxid_friend","to":"wxid_self","text":"ping","create_time":1786530000}`)
+	body := []byte(`{"account_session":"fixture-session-00000001","api_key":"wechat-a-key","device":"phone-a","direction":"recv","from":"wxid_friend","to":"wxid_self","text":"ping","create_time":1786530000}`)
 	recorder := httptest.NewRecorder()
 	server.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/webhook/lsposed/message", bytes.NewReader(body)))
 	if recorder.Code != http.StatusOK || !strings.Contains(recorder.Body.String(), `"persistence_error":"database unavailable"`) {
@@ -182,7 +186,8 @@ func TestIngestV2PersistenceFailureDoesNotPublishAndReturnsRetryableHTTPStatus(t
 	service := newTestService("", WithPersistence(&fakePersistence{inboundErr: databaseError}))
 	service.cfg.EventIdentityV2Devices = map[string]struct{}{"phone-a": {}}
 	result, err := service.Ingest(t.Context(), MessageEvent{
-		APIKey: testAPIKey, ID: "101", Device: "phone-a", From: "wxid_friend", To: "wxid_self",
+		AccountSession: fixtureSession,
+		APIKey:         testAPIKey, ID: "101", Device: "phone-a", From: "wxid_friend", To: "wxid_self",
 		Text: "ping", Direction: DirectionRecv, CreateTime: 1_786_530_000,
 	})
 	var persistenceError *IngestPersistenceError
@@ -193,7 +198,7 @@ func TestIngestV2PersistenceFailureDoesNotPublishAndReturnsRetryableHTTPStatus(t
 		t.Fatalf("failed v2 persistence published a live event: %+v", got)
 	}
 	server := NewHTTPServer(service, "admin").Handler()
-	body := []byte(`{"api_key":"wechat-a-key","device":"phone-a","direction":"recv","from":"wxid_friend","to":"wxid_self","text":"ping","create_time":1786530000}`)
+	body := []byte(`{"account_session":"fixture-session-00000001","api_key":"wechat-a-key","device":"phone-a","direction":"recv","from":"wxid_friend","to":"wxid_self","text":"ping","create_time":1786530000}`)
 	recorder := httptest.NewRecorder()
 	server.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/webhook/lsposed/message", bytes.NewReader(body)))
 	if recorder.Code != http.StatusServiceUnavailable {
@@ -208,15 +213,15 @@ func TestAcquireOutboxSessionRejectsConcurrentDeviceSession(t *testing.T) {
 	second := newTestService("", WithPersistence(leaser))
 	second.instanceID = "pod-b"
 
-	lease, err := first.AcquireOutboxSession(t.Context(), testAPIKey, "phone-a", "wxid_self")
+	lease, err := first.AcquireOutboxSession(t.Context(), testAPIKey, "phone-a", "wxid_self", fixtureSession)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := second.AcquireOutboxSession(t.Context(), testAPIKey, "phone-a", "wxid_self"); err != ErrModuleSessionActive {
+	if _, err := second.AcquireOutboxSession(t.Context(), testAPIKey, "phone-a", "wxid_self", fixtureSession); err != ErrModuleSessionActive {
 		t.Fatalf("expected active-session rejection, got %v", err)
 	}
 	first.ReleaseOutboxSession(t.Context(), lease)
-	if _, err := second.AcquireOutboxSession(t.Context(), testAPIKey, "phone-a", "wxid_self"); err != nil {
+	if _, err := second.AcquireOutboxSession(t.Context(), testAPIKey, "phone-a", "wxid_self", fixtureSession); err != nil {
 		t.Fatalf("expected session claim after release, got %v", err)
 	}
 }
@@ -233,12 +238,13 @@ func TestIngestUsesDatabaseAuthoritativeModuleConfiguration(t *testing.T) {
 	}
 	service := newTestService("", WithPersistence(persistence))
 	_, err := service.Ingest(t.Context(), MessageEvent{
-		APIKey:    testAPIKey,
-		Device:    "phone-a",
-		From:      "wxid_friend",
-		To:        "wxid_database_current",
-		Text:      "database authority",
-		Direction: DirectionRecv,
+		AccountSession: fixtureSession,
+		APIKey:         testAPIKey,
+		Device:         "phone-a",
+		From:           "wxid_friend",
+		To:             "wxid_database_current",
+		Text:           "database authority",
+		Direction:      DirectionRecv,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -309,18 +315,19 @@ func TestIngestDiscardsMediaPayload(t *testing.T) {
 	raw := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 1, 2, 3}
 
 	result, err := service.Ingest(t.Context(), MessageEvent{
-		APIKey:      testAPIKey,
-		ID:          "media-101",
-		Device:      "phone-a",
-		From:        "wxid_friend",
-		To:          "wxid_self",
-		Text:        "[鍥剧墖]",
-		MessageType: 3,
-		Direction:   DirectionRecv,
-		MediaKind:   "image",
-		MediaMime:   "image/png",
-		MediaName:   "photo.png",
-		MediaBase64: base64.StdEncoding.EncodeToString(raw),
+		AccountSession: fixtureSession,
+		APIKey:         testAPIKey,
+		ID:             "media-101",
+		Device:         "phone-a",
+		From:           "wxid_friend",
+		To:             "wxid_self",
+		Text:           "[鍥剧墖]",
+		MessageType:    3,
+		Direction:      DirectionRecv,
+		MediaKind:      "image",
+		MediaMime:      "image/png",
+		MediaName:      "photo.png",
+		MediaBase64:    base64.StdEncoding.EncodeToString(raw),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -343,12 +350,13 @@ func TestLsposedWebhookStoresInboundMessageOnly(t *testing.T) {
 	server := NewHTTPServer(service, "admin").Handler()
 
 	body, err := json.Marshal(MessageEvent{
-		APIKey:    testAPIKey,
-		Device:    "phone-a",
-		Direction: DirectionRecv,
-		From:      "wxid_friend",
-		To:        "wxid_self",
-		Text:      "ping",
+		AccountSession: fixtureSession,
+		APIKey:         testAPIKey,
+		Device:         "phone-a",
+		Direction:      DirectionRecv,
+		From:           "wxid_friend",
+		To:             "wxid_self",
+		Text:           "ping",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -475,12 +483,13 @@ func TestLiveEventsStreamsPublishedMessages(t *testing.T) {
 	}()
 
 	body, err := json.Marshal(MessageEvent{
-		APIKey:    testAPIKey,
-		Device:    "phone-a",
-		Direction: DirectionRecv,
-		From:      "wxid_friend",
-		To:        "wxid_self",
-		Text:      "live ping",
+		AccountSession: fixtureSession,
+		APIKey:         testAPIKey,
+		Device:         "phone-a",
+		Direction:      DirectionRecv,
+		From:           "wxid_friend",
+		To:             "wxid_self",
+		Text:           "live ping",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -512,13 +521,14 @@ func TestSentMessagesAreObservedWithoutBusinessRouting(t *testing.T) {
 	outbox := &fakeOutbox{}
 	service := newTestService("", WithOutbox(outbox))
 	result, err := service.Ingest(t.Context(), MessageEvent{
-		APIKey:    testAPIKey,
-		ID:        "sent-101",
-		Device:    "phone-a",
-		From:      "wxid_self",
-		To:        "wxid_friend",
-		Text:      "寮€澶氬彿",
-		Direction: DirectionSent,
+		AccountSession: fixtureSession,
+		APIKey:         testAPIKey,
+		ID:             "sent-101",
+		Device:         "phone-a",
+		From:           "wxid_self",
+		To:             "wxid_friend",
+		Text:           "寮€澶氬彿",
+		Direction:      DirectionSent,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -612,6 +622,7 @@ func TestRegisterModuleKeepsIdentityStableAcrossWeChatSwitch(t *testing.T) {
 	service := newTestService("http://127.0.0.1:1")
 
 	first, err := service.RegisterModule(t.Context(), ModuleRegistrationRequest{
+		InstanceID: fixtureInstance, AccountSession: fixtureNextSession, AccountGeneration: 2,
 		APIKey:   "wechat-a-key",
 		Device:   "phone-a",
 		WxID:     "wxid_wechat_a1",
@@ -621,6 +632,7 @@ func TestRegisterModuleKeepsIdentityStableAcrossWeChatSwitch(t *testing.T) {
 		t.Fatal(err)
 	}
 	moved, err := service.RegisterModule(t.Context(), ModuleRegistrationRequest{
+		InstanceID: fixtureInstance, AccountSession: "fixture-session-00000003", AccountGeneration: 3,
 		APIKey:   "wechat-a-key",
 		Device:   "phone-a",
 		WxID:     "wxid_wechat_a2",
@@ -639,6 +651,7 @@ func TestRegisterModuleKeepsIdentityStableAcrossWeChatSwitch(t *testing.T) {
 		t.Fatalf("device wxid should follow the latest registration: ok=%v device=%+v", ok, device)
 	}
 	other, err := service.RegisterModule(t.Context(), ModuleRegistrationRequest{
+		InstanceID: fixtureInstance, AccountSession: fixtureNextSession, AccountGeneration: 2,
 		APIKey:   "wechat-b-key",
 		Device:   "phone-a",
 		WxID:     "wxid_wechat_b",
@@ -665,6 +678,7 @@ func TestRegisterModuleKeepsAPIKeyDeviceWhenWxIDWasSeenOnAnotherDevice(t *testin
 	service := newTestService("http://127.0.0.1:1", WithPersistence(persistence))
 
 	result, err := service.RegisterModule(t.Context(), ModuleRegistrationRequest{
+		InstanceID: fixtureInstance, AccountSession: fixtureNextSession, AccountGeneration: 2,
 		APIKey:   "wechat-b-key",
 		WxID:     "wxid_self",
 		Nickname: "Same WeChat",
@@ -700,6 +714,7 @@ func TestModuleOutboxIgnoresStaleOwnerWxIDAfterSwitch(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := service.RegisterModule(t.Context(), ModuleRegistrationRequest{
+		InstanceID: fixtureInstance, AccountSession: fixtureNextSession, AccountGeneration: 2,
 		APIKey:   "wechat-a-key",
 		Device:   "phone-a",
 		WxID:     "wxid_self_new",
@@ -708,18 +723,20 @@ func TestModuleOutboxIgnoresStaleOwnerWxIDAfterSwitch(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := service.PollOutbox(t.Context(), ModulePollRequest{
-		APIKey: testAPIKey,
-		Device: "phone-a",
-		WxID:   "wxid_self",
-		Limit:  1,
-	}); err == nil || !strings.Contains(err.Error(), "not current device wxid") {
+		AccountSession: fixtureSession,
+		APIKey:         testAPIKey,
+		Device:         "phone-a",
+		WxID:           "wxid_self",
+		Limit:          1,
+	}); !errors.Is(err, ErrAccountSession) {
 		t.Fatalf("expected stale owner poll rejection, got %v", err)
 	}
 	items, err := service.PollOutbox(t.Context(), ModulePollRequest{
-		APIKey: testAPIKey,
-		Device: "phone-a",
-		WxID:   "wxid_self_new",
-		Limit:  1,
+		AccountSession: fixtureNextSession,
+		APIKey:         testAPIKey,
+		Device:         "phone-a",
+		WxID:           "wxid_self_new",
+		Limit:          1,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -742,6 +759,7 @@ func TestRegisterModulePersistsStableIdentity(t *testing.T) {
 	service := newTestService("http://127.0.0.1:1", WithPersistence(persistence))
 
 	result, err := service.RegisterModule(t.Context(), ModuleRegistrationRequest{
+		InstanceID: fixtureInstance, AccountSession: fixtureNextSession, AccountGeneration: 2,
 		APIKey:   "wechat-a-key",
 		Device:   "phone-a",
 		WxID:     "wxid_new_self",
@@ -770,13 +788,14 @@ func TestIngestRecordsPersistenceChain(t *testing.T) {
 	service := newTestService("", WithPersistence(persistence), WithOutbox(outbox))
 
 	result, err := service.Ingest(t.Context(), MessageEvent{
-		APIKey:    testAPIKey,
-		ID:        "persist-101",
-		Device:    "phone-a",
-		From:      "wxid_friend",
-		To:        "wxid_self",
-		Text:      "ping",
-		Direction: DirectionRecv,
+		AccountSession: fixtureSession,
+		APIKey:         testAPIKey,
+		ID:             "persist-101",
+		Device:         "phone-a",
+		From:           "wxid_friend",
+		To:             "wxid_self",
+		Text:           "ping",
+		Direction:      DirectionRecv,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -796,7 +815,7 @@ func TestModuleRegisterEndpointUsesAPIKey(t *testing.T) {
 	service := newTestService("")
 	server := NewHTTPServer(service, "admin").Handler()
 
-	body := []byte(`{"api_key":"wechat-a-key","device":"phone-a","wxid":"wxid_module","nickname":"Module WeChat"}`)
+	body := []byte(`{"instance_id":"fixture-installation-00001","account_session":"fixture-session-00000002","account_generation":2,"api_key":"wechat-a-key","device":"phone-a","wxid":"wxid_module","nickname":"Module WeChat"}`)
 	req := httptest.NewRequest(http.MethodPost, "/module/register", bytes.NewReader(body))
 	rec := httptest.NewRecorder()
 	server.ServeHTTP(rec, req)
@@ -854,6 +873,7 @@ func TestAPIKeyDisableStopsAndEnableRestoresModuleAuth(t *testing.T) {
 	}
 
 	_, err := service.RegisterModule(t.Context(), ModuleRegistrationRequest{
+		InstanceID: fixtureInstance, AccountSession: fixtureNextSession, AccountGeneration: 2,
 		APIKey: "wechat-a-key",
 		WxID:   "wxid_module",
 	})
@@ -869,6 +889,7 @@ func TestAPIKeyDisableStopsAndEnableRestoresModuleAuth(t *testing.T) {
 		t.Fatalf("unexpected enable response status=%d body=%s", enableRec.Code, enableRec.Body.String())
 	}
 	if _, err := service.RegisterModule(t.Context(), ModuleRegistrationRequest{
+		InstanceID: fixtureInstance, AccountSession: fixtureNextSession, AccountGeneration: 2,
 		APIKey: "wechat-a-key",
 		WxID:   "wxid_module",
 	}); err != nil {
@@ -1089,7 +1110,7 @@ func TestModuleContactsSnapshotEndpointPersistsContacts(t *testing.T) {
 	service := newTestService("http://127.0.0.1:1", WithPersistence(persistence))
 	server := NewHTTPServer(service, "admin").Handler()
 
-	body := []byte(`{"api_key":"wechat-a-key","device":"phone-a","wxid":"wxid_self","complete":true,"contacts":[{"wxid":"wxid_friend","nickname":"Friend"},{"wxid":"","nickname":"ignored"}]}`)
+	body := []byte(`{"account_session":"fixture-session-00000001","api_key":"wechat-a-key","device":"phone-a","wxid":"wxid_self","complete":true,"contacts":[{"wxid":"wxid_friend","nickname":"Friend"},{"wxid":"","nickname":"ignored"}]}`)
 	req := httptest.NewRequest(http.MethodPost, "/module/contacts/snapshot", bytes.NewReader(body))
 	rec := httptest.NewRecorder()
 	server.ServeHTTP(rec, req)
@@ -1194,7 +1215,7 @@ func TestModuleOutboxPollAndAckEndpoints(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	pollBody := []byte(`{"api_key":"wechat-a-key","device":"phone-a","limit":10}`)
+	pollBody := []byte(`{"account_session":"fixture-session-00000001","api_key":"wechat-a-key","device":"phone-a","limit":10}`)
 	pollReq := httptest.NewRequest(http.MethodPost, "/module/outbox/poll", bytes.NewReader(pollBody))
 	pollRec := httptest.NewRecorder()
 	server.ServeHTTP(pollRec, pollReq)
@@ -1212,7 +1233,7 @@ func TestModuleOutboxPollAndAckEndpoints(t *testing.T) {
 		t.Fatalf("unexpected poll payload: %s", pollRec.Body.String())
 	}
 
-	ackBody := []byte(`{"api_key":"wechat-a-key","device":"phone-a","items":[{"id":1,"status":"sent","chat_record_id":9001}]}`)
+	ackBody := []byte(`{"account_session":"fixture-session-00000001","api_key":"wechat-a-key","device":"phone-a","items":[{"id":1,"status":"sent","chat_record_id":9001}]}`)
 	ackReq := httptest.NewRequest(http.MethodPost, "/module/outbox/ack", bytes.NewReader(ackBody))
 	ackRec := httptest.NewRecorder()
 	server.ServeHTTP(ackRec, ackReq)
@@ -1239,7 +1260,7 @@ func TestModuleOutboxWebSocketPushAndAck(t *testing.T) {
 	server := httptest.NewServer(NewHTTPServer(service, "admin").Handler())
 	defer server.Close()
 
-	conn := dialTestWebSocket(t, server.URL, "/module/outbox/ws?api_key=wechat-a-key&device=phone-a&wxid=wxid_self")
+	conn := dialTestWebSocket(t, server.URL, "/module/outbox/ws?api_key=wechat-a-key&device=phone-a&wxid=wxid_self&account_session="+fixtureSession)
 	defer conn.close()
 
 	ready := readTestWSMessage(t, conn)
@@ -1295,7 +1316,7 @@ func TestModuleOutboxWebSocketProbesBeforeLeasing(t *testing.T) {
 	server := httptest.NewServer(NewHTTPServer(service, "admin").Handler())
 	defer server.Close()
 
-	conn := dialTestWebSocket(t, server.URL, "/module/outbox/ws?api_key=wechat-a-key&device=phone-a&wxid=wxid_self")
+	conn := dialTestWebSocket(t, server.URL, "/module/outbox/ws?api_key=wechat-a-key&device=phone-a&wxid=wxid_self&account_session="+fixtureSession)
 	defer conn.close()
 	if ready := readTestWSMessage(t, conn); ready.Type != "ready" || !ready.OK {
 		t.Fatalf("unexpected ready message: %+v", ready)
@@ -1335,7 +1356,7 @@ func TestModuleOutboxWebSocketProbeTimeoutLeavesItemPending(t *testing.T) {
 	server := httptest.NewServer(NewHTTPServer(service, "admin").Handler())
 	defer server.Close()
 
-	conn := dialTestWebSocket(t, server.URL, "/module/outbox/ws?api_key=wechat-a-key&device=phone-a&wxid=wxid_self")
+	conn := dialTestWebSocket(t, server.URL, "/module/outbox/ws?api_key=wechat-a-key&device=phone-a&wxid=wxid_self&account_session="+fixtureSession)
 	defer conn.close()
 	if ready := readTestWSMessage(t, conn); ready.Type != "ready" || !ready.OK {
 		t.Fatalf("unexpected ready message: %+v", ready)
@@ -1374,7 +1395,7 @@ func TestModuleOutboxWebSocketKeepsSecondItemPendingUntilAck(t *testing.T) {
 	server := httptest.NewServer(NewHTTPServer(service, "admin").Handler())
 	defer server.Close()
 
-	conn := dialTestWebSocket(t, server.URL, "/module/outbox/ws?api_key=wechat-a-key&device=phone-a&wxid=wxid_self")
+	conn := dialTestWebSocket(t, server.URL, "/module/outbox/ws?api_key=wechat-a-key&device=phone-a&wxid=wxid_self&account_session="+fixtureSession)
 	defer conn.close()
 	if ready := readTestWSMessage(t, conn); ready.Type != "ready" || !ready.OK {
 		t.Fatalf("unexpected ready message: %+v", ready)
@@ -1436,9 +1457,10 @@ func TestModuleOutboxPollIsSerializedForWeChatSender(t *testing.T) {
 	}
 
 	items, err := service.PollOutbox(t.Context(), ModulePollRequest{
-		APIKey: testAPIKey,
-		Device: "phone-a",
-		Limit:  10,
+		AccountSession: fixtureSession,
+		APIKey:         testAPIKey,
+		Device:         "phone-a",
+		Limit:          10,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1451,6 +1473,7 @@ func TestModuleOutboxPollIsSerializedForWeChatSender(t *testing.T) {
 func TestModuleRegisterUsesWebBoundDevice(t *testing.T) {
 	service := newTestService("http://127.0.0.1:1")
 	result, err := service.RegisterModule(t.Context(), ModuleRegistrationRequest{
+		InstanceID: fixtureInstance, AccountSession: fixtureNextSession, AccountGeneration: 2,
 		APIKey: "wechat-phone-b-key",
 		Device: "phone-a",
 		WxID:   "wxid_self_wrong_device",
@@ -1466,9 +1489,10 @@ func TestModuleRegisterUsesWebBoundDevice(t *testing.T) {
 func pollOutbox(t *testing.T, service *Service, device string, limit int) []ModuleOutboxItem {
 	t.Helper()
 	items, err := service.PollOutbox(t.Context(), ModulePollRequest{
-		APIKey: testAPIKey,
-		Device: device,
-		Limit:  limit,
+		AccountSession: fixtureSession,
+		APIKey:         testAPIKey,
+		Device:         device,
+		Limit:          limit,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1477,7 +1501,7 @@ func pollOutbox(t *testing.T, service *Service, device string, limit int) []Modu
 }
 
 func newTestService(legacyEndpoint string, opts ...Option) *Service {
-	return NewService(Config{
+	s := NewService(Config{
 		DefaultDevice: "phone-a",
 		Devices: map[string]config.Device{
 			"phone-a": {
@@ -1507,9 +1531,12 @@ func newTestService(legacyEndpoint string, opts ...Option) *Service {
 			},
 		},
 	}, opts...)
+	seedAuthorizedFixture(s)
+	return s
 }
 
 type fakePersistence struct {
+	accounts         *Service
 	mu               sync.Mutex
 	deviceName       string
 	deviceWxID       string

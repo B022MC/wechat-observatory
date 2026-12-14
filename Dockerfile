@@ -29,6 +29,7 @@ COPY --from=web-build /src/internal/bridge/admin_dist ./internal/bridge/admin_di
 COPY --from=device-web-build /src/internal/bridge/device_dist ./internal/bridge/device_dist
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o /out/wechat-observatory ./cmd/bridge
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o /out/wechat-observatory-db ./cmd/bridge-db
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o /out/bridge-admission-check ./cmd/bridge-admission-check
 
 FROM alpine:3.21
 
@@ -37,6 +38,7 @@ RUN sed -i 's/dl-cdn.alpinelinux.org/mirrors.aliyun.com/g' /etc/apk/repositories
 RUN adduser -D -H -u 10001 appuser
 COPY --from=build /out/wechat-observatory /usr/local/bin/wechat-observatory
 COPY --from=build /out/wechat-observatory-db /usr/local/bin/wechat-observatory-db
+COPY --from=build /out/bridge-admission-check /usr/local/bin/bridge-admission-check
 
 USER appuser
 EXPOSE 8088

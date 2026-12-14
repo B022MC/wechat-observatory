@@ -13,6 +13,7 @@
 | `BRIDGE_API_KEYS` | 无 MySQL 时建议填 | 初始 API Key，格式 `key|device|nickname` |
 | `BRIDGE_MYSQL_DSN` | 生产建议填 | MySQL DSN |
 | `BRIDGE_MYSQL_AUTO_MIGRATE` | 否 | 是否启动时自动迁移，生产建议 `false` |
+| `BRIDGE_DURABLE_ACK_DEVICES` | 否 | 按设备名启用发送回执保护，多个设备用逗号分隔。默认留空。手机断开后服务端最多用 12 秒完成已收到的单条成功回执。重试时核对当前账号、任务编号和微信消息编号。 |
 
 ## Docker Compose
 

@@ -25,31 +25,34 @@ const (
 )
 
 type MessageEvent struct {
-	Sequence     int64     `json:"-"`
-	EventKey     string    `json:"event_key,omitempty"`
-	APIKey       string    `json:"api_key,omitempty"`
-	ID           string    `json:"id"`
-	EventID      int64     `json:"event_id"`
-	ChatRecordID int64     `json:"chat_record_id"`
-	Device       string    `json:"device"`
-	OwnerWxID    string    `json:"owner_wxid,omitempty"`
-	From         string    `json:"from"`
-	To           string    `json:"to"`
-	RoomID       string    `json:"room_id"`
-	Sender       string    `json:"sender"`
-	Text         string    `json:"text"`
-	MessageType  int32     `json:"message_type"`
-	MediaKind    string    `json:"media_kind,omitempty"`
-	MediaMime    string    `json:"media_mime,omitempty"`
-	MediaName    string    `json:"media_name,omitempty"`
-	MediaURL     string    `json:"media_url,omitempty"`
-	MediaSize    int64     `json:"media_size,omitempty"`
-	MediaBase64  string    `json:"media_base64,omitempty"`
-	CreateTime   int64     `json:"create_time"`
-	Direction    Direction `json:"direction"`
-	RawProvider  string    `json:"raw_provider"`
-	ChatKind     ChatKind  `json:"chat_kind,omitempty"`
-	Conversation string    `json:"chat_id,omitempty"`
+	SourceReceipt    string          `json:"source_receipt,omitempty"`
+	SourceProvenance *RecoverySource `json:"-"`
+	AccountSession   string          `json:"account_session,omitempty"`
+	Sequence         int64           `json:"-"`
+	EventKey         string          `json:"event_key,omitempty"`
+	APIKey           string          `json:"api_key,omitempty"`
+	ID               string          `json:"id"`
+	EventID          int64           `json:"event_id"`
+	ChatRecordID     int64           `json:"chat_record_id"`
+	Device           string          `json:"device"`
+	OwnerWxID        string          `json:"owner_wxid,omitempty"`
+	From             string          `json:"from"`
+	To               string          `json:"to"`
+	RoomID           string          `json:"room_id"`
+	Sender           string          `json:"sender"`
+	Text             string          `json:"text"`
+	MessageType      int32           `json:"message_type"`
+	MediaKind        string          `json:"media_kind,omitempty"`
+	MediaMime        string          `json:"media_mime,omitempty"`
+	MediaName        string          `json:"media_name,omitempty"`
+	MediaURL         string          `json:"media_url,omitempty"`
+	MediaSize        int64           `json:"media_size,omitempty"`
+	MediaBase64      string          `json:"media_base64,omitempty"`
+	CreateTime       int64           `json:"create_time"`
+	Direction        Direction       `json:"direction"`
+	RawProvider      string          `json:"raw_provider"`
+	ChatKind         ChatKind        `json:"chat_kind,omitempty"`
+	Conversation     string          `json:"chat_id,omitempty"`
 }
 
 func (e MessageEvent) Validate() error {
@@ -168,10 +171,11 @@ func IsCanonicalEventKeyV2(value string) bool {
 }
 
 type SendTextRequest struct {
-	Device    string   `json:"device"`
-	OwnerWxID string   `json:"owner_wxid,omitempty"`
-	WxIDs     []string `json:"wx_ids"`
-	Text      string   `json:"text"`
+	AccountGeneration *int64   `json:"account_generation,omitempty"`
+	Device            string   `json:"device"`
+	OwnerWxID         string   `json:"owner_wxid,omitempty"`
+	WxIDs             []string `json:"wx_ids"`
+	Text              string   `json:"text"`
 }
 
 func (req SendTextRequest) Validate(defaultDevice string) (SendTextRequest, error) {
@@ -198,31 +202,51 @@ func (req SendTextRequest) Validate(defaultDevice string) (SendTextRequest, erro
 }
 
 type ModuleRegistrationRequest struct {
-	APIKey   string `json:"api_key"`
-	Device   string `json:"device"`
-	WxID     string `json:"wxid"`
-	Nickname string `json:"nickname"`
+	InstanceID        string `json:"instance_id,omitempty"`
+	AccountSession    string `json:"account_session,omitempty"`
+	AccountGeneration int64  `json:"account_generation,omitempty"`
+	APIKey            string `json:"api_key"`
+	Device            string `json:"device"`
+	WxID              string `json:"wxid"`
+	Nickname          string `json:"nickname"`
+	Takeover          string `json:"takeover,omitempty"`
+	DeviceModel       string `json:"device_model,omitempty"`
+	AndroidVersion    string `json:"android_version,omitempty"`
+	WeChatVersion     string `json:"wechat_version,omitempty"`
+	ModuleVersion     string `json:"module_version,omitempty"`
 }
 
 func (req ModuleRegistrationRequest) Validate(defaultDevice string) (ModuleRegistrationRequest, error) {
 	req.APIKey = strings.TrimSpace(req.APIKey)
 	req.Device = strings.TrimSpace(req.Device)
 	req.WxID = strings.TrimSpace(req.WxID)
-	req.Nickname = strings.TrimSpace(req.Nickname)
+	req.Nickname = truncateRunes(strings.TrimSpace(req.Nickname), 255)
+	req.Takeover = strings.ToLower(strings.TrimSpace(req.Takeover))
+	if req.Takeover != TakeoverForeground {
+		req.Takeover = ""
+	}
+	req.DeviceModel = truncateRunes(strings.TrimSpace(req.DeviceModel), 128)
+	req.AndroidVersion = truncateRunes(strings.TrimSpace(req.AndroidVersion), 64)
+	req.WeChatVersion = truncateRunes(strings.TrimSpace(req.WeChatVersion), 64)
+	req.ModuleVersion = truncateRunes(strings.TrimSpace(req.ModuleVersion), 64)
 	if req.APIKey == "" {
 		return req, errors.New("api_key is required")
 	}
 	if req.WxID == "" {
 		return req, errors.New("wxid is required")
 	}
+	if len([]rune(req.WxID)) > 191 {
+		return req, errors.New("wxid exceeds 191 characters")
+	}
 	return req, nil
 }
 
 type ModulePollRequest struct {
-	APIKey string `json:"api_key"`
-	Device string `json:"device"`
-	WxID   string `json:"wxid"`
-	Limit  int    `json:"limit"`
+	AccountSession string `json:"account_session,omitempty"`
+	APIKey         string `json:"api_key"`
+	Device         string `json:"device"`
+	WxID           string `json:"wxid"`
+	Limit          int    `json:"limit"`
 }
 
 func (req ModulePollRequest) Validate(defaultDevice string) (ModulePollRequest, error) {
@@ -248,12 +272,13 @@ func (req ModulePollRequest) Validate(defaultDevice string) (ModulePollRequest, 
 }
 
 type ModuleAckRequest struct {
-	APIKey string          `json:"api_key"`
-	Device string          `json:"device"`
-	WxID   string          `json:"wxid,omitempty"`
-	Items  []ModuleAckItem `json:"items"`
-	IDs    []int64         `json:"ids,omitempty"`
-	Error  string          `json:"error,omitempty"`
+	AccountSession string          `json:"account_session,omitempty"`
+	APIKey         string          `json:"api_key"`
+	Device         string          `json:"device"`
+	WxID           string          `json:"wxid,omitempty"`
+	Items          []ModuleAckItem `json:"items"`
+	IDs            []int64         `json:"ids,omitempty"`
+	Error          string          `json:"error,omitempty"`
 }
 
 type ModuleAckItem struct {
@@ -261,6 +286,14 @@ type ModuleAckItem struct {
 	Status       string `json:"status"`
 	Error        string `json:"error,omitempty"`
 	ChatRecordID int64  `json:"chat_record_id,omitempty"`
+}
+
+func (req ModuleAckRequest) hasNativeSentReceipt() bool {
+	if len(req.Items) != 1 || len(req.IDs) != 0 || req.AccountSession == "" || req.WxID == "" {
+		return false
+	}
+	a := req.Items[0]
+	return a.Status == "sent" && a.ID > 0 && a.ChatRecordID > 0 && a.Error == ""
 }
 
 func (req ModuleAckRequest) Validate(defaultDevice string) (ModuleAckRequest, error) {
@@ -312,11 +345,12 @@ type ModuleOutboxItem struct {
 }
 
 type ModuleContactSnapshotRequest struct {
-	APIKey   string          `json:"api_key"`
-	Device   string          `json:"device"`
-	WxID     string          `json:"wxid"`
-	Complete bool            `json:"complete"`
-	Contacts []ModuleContact `json:"contacts"`
+	AccountSession string          `json:"account_session,omitempty"`
+	APIKey         string          `json:"api_key"`
+	Device         string          `json:"device"`
+	WxID           string          `json:"wxid"`
+	Complete       bool            `json:"complete"`
+	Contacts       []ModuleContact `json:"contacts"`
 }
 
 type ModuleContact struct {

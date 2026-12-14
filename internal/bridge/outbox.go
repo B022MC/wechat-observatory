@@ -88,7 +88,7 @@ func (o *MemoryOutbox) AckReplyActions(_ context.Context, req ModuleAckRequest) 
 	out := []ModuleOutboxItem{}
 	for i := range o.items {
 		ack, ok := acks[o.items[i].ID]
-		if !ok || o.items[i].Device != req.Device {
+		if !ok || o.items[i].Device != req.Device || o.items[i].Status != "leased" {
 			continue
 		}
 		if strings.TrimSpace(req.WxID) != "" && strings.TrimSpace(o.items[i].OwnerWxID) != strings.TrimSpace(req.WxID) {
@@ -104,6 +104,32 @@ func (o *MemoryOutbox) AckReplyActions(_ context.Context, req ModuleAckRequest) 
 		out = append(out, o.items[i].ModuleOutboxItem)
 	}
 	return out, nil
+}
+
+func (o *MemoryOutbox) CancelAccountOutbox(_ context.Context, device, keepOwner string) error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	for i := range o.items {
+		item := &o.items[i]
+		if item.Device == device && (item.Status == "leased" || (item.Status == "pending" && item.OwnerWxID != keepOwner)) {
+			item.Status = "cancelled"
+			item.LastError = "account session changed"
+			item.leaseUntil = time.Time{}
+			item.UpdatedAt = formatRFC3339(o.now())
+		}
+	}
+	return nil
+}
+
+func (o *MemoryOutbox) FindSentReceipt(_ context.Context, device, owner string, ack ModuleAckItem) (ModuleOutboxItem, bool, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	for _, item := range o.items {
+		if item.ID == ack.ID && item.Device == device && item.OwnerWxID == owner && item.Status == "sent" && item.ChatRecordID == ack.ChatRecordID {
+			return item.ModuleOutboxItem, true, nil
+		}
+	}
+	return ModuleOutboxItem{}, false, nil
 }
 
 func formatRFC3339(t time.Time) string {
