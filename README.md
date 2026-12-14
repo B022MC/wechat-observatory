@@ -4,7 +4,7 @@
 
 | 分支或标签 | Android 模块 | 说明 |
 | --- | --- | --- |
-| `main` · [v21](https://github.com/B022MC/wechat-observatory/releases/tag/v21) | `0.1.20-receipt-recovery-rc1`（21） | 已合并看台回执恢复、管理台聊天切换隔离及手机端断网重试。Android 为 RC1 构建，本地测试通过，尚未完成真机验收。 |
+| `main` · [v21](https://github.com/B022MC/wechat-observatory/releases/tag/v21) | `0.1.20-receipt-recovery-rc1`（21） | 已合并看台回执恢复、管理台聊天切换隔离及手机端断网重试。Android 为 RC1 构建。 |
 | `v21-rc1` | `0.1.20-receipt-recovery-rc1`（21） | 本次合并前的开发快照，保留原始版本定位。 |
 | `v20` | `0.1.19-outbox-keepalive-r2`（20） | 上一版手机端源码，含账号隔离、发送记录、息屏取单和保活。 |
 
