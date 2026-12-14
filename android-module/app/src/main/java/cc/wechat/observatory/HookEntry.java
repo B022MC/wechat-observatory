@@ -1,9 +1,17 @@
 package cc.wechat.observatory;
 
+import android.content.BroadcastReceiver;
 import android.content.ContentValues;
 import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.PackageInfo;
+import android.app.Activity;
 import android.app.Application;
+import android.net.Uri;
+import android.os.Build;
+import android.os.PowerManager;
+import android.widget.Toast;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Base64;
@@ -47,13 +55,26 @@ import javax.net.ssl.SSLSocketFactory;
 
 import cc.wechat.observatory.config.BridgeConfig;
 import cc.wechat.observatory.gateway.GatewayEndpoint;
+import cc.wechat.observatory.gateway.OutboxReceipts;
 import cc.wechat.observatory.gateway.WebSocketFrame;
 import cc.wechat.observatory.model.MessagePayload;
 import cc.wechat.observatory.util.BridgeLogger;
 import cc.wechat.observatory.wechat.LocalMessageConfirmation;
-import cc.wechat.observatory.wechat.HistoricalMessageReplayGuard;
+import cc.wechat.observatory.wechat.OutboxLoopTelemetry;
 import cc.wechat.observatory.wechat.QueueSubmissionRetrier;
+import cc.wechat.observatory.wechat.OutboxDeliveryPacing;
 import cc.wechat.observatory.wechat.SendResult;
+import cc.wechat.observatory.wechat.RuntimeAccount;
+import cc.wechat.observatory.wechat.AccountSession;
+import cc.wechat.observatory.wechat.AccountDatabaseSelector;
+import cc.wechat.observatory.wechat.WeChatAccountResolver;
+import cc.wechat.observatory.wechat.DeviceRole;
+import cc.wechat.observatory.wechat.HookTargets;
+import cc.wechat.observatory.wechat.ScreenAwarePacing;
+import cc.wechat.observatory.wechat.WeChatScope;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
@@ -69,30 +90,70 @@ public final class HookEntry implements IXposedHookLoadPackage {
     private static final String WECHAT_PACKAGE = "com.tencent.mm";
     private static final AtomicBoolean WORKER_STARTED = new AtomicBoolean(false);
     private static final AtomicBoolean OUTBOX_WORKER_STARTED = new AtomicBoolean(false);
-    private static final HistoricalMessageReplayGuard HISTORICAL_MESSAGE_REPLAY_GUARD = new HistoricalMessageReplayGuard();
     private static volatile String LAST_READY_STATE = "";
     private static volatile String LAST_CLASSLOADER_STATE = "";
-    private static volatile Object LAST_DATABASE;
-    private static volatile long LAST_CONTACT_SYNC_AT = 0L;
-    private static volatile long LAST_CONTACT_SYNC_SKIP_LOG_AT = 0L;
     private static volatile long LAST_CONTACT_SCAN_LOG_AT = 0L;
-    private static volatile long LAST_MESSAGE_POLL_AT = 0L;
-    private static volatile long LAST_MESSAGE_ID = 0L;
-    private static volatile boolean MESSAGE_WATERMARK_READY = false;
-    private static volatile boolean STALE_MESSAGE_REPLAY_LIMIT_LOGGED = false;
     private static volatile boolean CAPABILITY_REPORTED = false;
     private static volatile long LAST_WEBSOCKET_FAIL_LOG_AT = 0L;
     private static volatile String CURRENT_WXID = "";
-    private static volatile String CURRENT_NICKNAME = "";
     private static volatile String REGISTERED_KEY = "";
     private static volatile String REGISTERED_DEVICE = "";
     private static volatile long LAST_REGISTER_ATTEMPT_AT = 0L;
     private static volatile long LAST_REGISTER_SUCCESS_AT = 0L;
     private static volatile Context APP_CONTEXT;
     private static volatile ClassLoader WECHAT_CLASS_LOADER;
+    private static volatile RuntimeAccount CURRENT_ACCOUNT;
+    private static volatile long LAST_ACCOUNT_ERROR_AT;
+    private static final Object ACCOUNT_UPLOAD_LOCK = new Object();
+    private static final ExecutorService INSERT_REPORTER = Executors.newSingleThreadExecutor();
     private static final int SEND_QUEUE_MAX_ATTEMPTS = 5;
     private static final long SEND_QUEUE_RETRY_DELAY_MS = 500L;
     private static final int SEND_STATUS_MAX_CHECKS = 10;
+
+    private static final cc.wechat.observatory.gateway.DiagnosticsReporter DIAGNOSTICS =
+            cc.wechat.observatory.gateway.DiagnosticsReporter.create();
+    private static volatile String LAST_ACCOUNT_ERROR = "";
+    private static volatile String LAST_REGISTER_PROBLEM = "";
+    private static volatile String LAST_CAPABILITY_REPORT = "";
+    private static final AtomicBoolean STARTUP_REPORTED = new AtomicBoolean(false);
+    private static volatile boolean WECHAT_READY;
+    private static volatile String LAST_OUTBOX_STAGE = "";
+    private static volatile long LAST_OUTBOX_PROGRESS_AT = System.currentTimeMillis();
+    private static final long OUTBOX_QUIET_REPORT_MS = 60000L;
+    private static final long OUTBOX_STALL_REPORT_MS = 300000L;
+    /** A failed outbox cycle retries in about a second instead of the idle floor. */
+    private static final long OUTBOX_FAILURE_RETRY_MIN_MS = 1000L;
+    private static final long OUTBOX_FAILURE_RETRY_MAX_MS = 5000L;
+    /**
+     * One pickup summary per window. Phones share a NAT address and the server
+     * accepts 30 diagnostic posts per IP per minute, so 20 duty phones at a
+     * 3-minute window stay well under the limit.
+     */
+    private static final long OUTBOX_TELEMETRY_WINDOW_MS = 180000L;
+    /** A single pick-up slower than this is reported immediately, not at window end. */
+    private static final long OUTBOX_SLOW_FETCH_MS = 5000L;
+    /**
+     * Held while the screen is off so the scheduler keeps running the outbox
+     * loop. A frozen process does not sleep and does not poll; the lock is the
+     * only lever a module running inside WeChat can pull on its own.
+     *
+     * <p>Every acquire carries a timeout and is renewed by the next round, so a
+     * stuck thread cannot pin the CPU forever.
+     */
+    private static final long OUTBOX_WAKE_LOCK_TIMEOUT_MS = 10L * 60L * 1000L;
+    private static final long OUTBOX_WAKE_LOCK_ERROR_INTERVAL_MS = 5L * 60L * 1000L;
+    private static volatile PowerManager.WakeLock OUTBOX_WAKE_LOCK;
+    private static volatile long LAST_OUTBOX_WAKE_LOCK_ERROR_AT;
+    private static final AtomicBoolean OUTBOX_WATCHDOG_STARTED = new AtomicBoolean(false);
+    private static final DeviceRole ROLE = new DeviceRole();
+    private static final ScreenAwarePacing SCREEN_PACING = new ScreenAwarePacing();
+    private static final AtomicBoolean SCREEN_RECEIVER_REGISTERED = new AtomicBoolean(false);
+    private static volatile HookTargets HOOK_TARGETS = HookTargets.defaults();
+    private static volatile boolean FORCE_REREGISTER;
+    private static final AtomicInteger STARTED_ACTIVITIES = new AtomicInteger(0);
+    private static volatile long BACKGROUND_SINCE = 0L;
+    private static final long FOREGROUND_DEBOUNCE_MS = 1500L;
+    private static final String STATUS_PROVIDER_URI = "content://cc.wechat.observatory.config/status";
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
@@ -100,12 +161,20 @@ public final class HookEntry implements IXposedHookLoadPackage {
             return;
         }
         boolean mainProcess = WECHAT_PACKAGE.equals(lpparam.processName);
+        if (!mainProcess) {
+            return; // Only the main process owns the logged-in account and its registration.
+        }
+
+        // Resolve hook targets before the first findClass. A WeChat release that
+        // renamed an internal class is exactly what a bound override exists for.
+        HookTargets targets = resolveHookTargets();
+        HOOK_TARGETS = targets;
 
         try {
-            Class<?> sqliteDatabase = XposedHelpers.findClass("com.tencent.wcdb.database.SQLiteDatabase", lpparam.classLoader);
+            Class<?> sqliteDatabase = XposedHelpers.findClass(targets.observationClass, lpparam.classLoader);
             XposedHelpers.findAndHookMethod(
                     sqliteDatabase,
-                    "insertWithOnConflict",
+                    targets.observationMethod,
                     String.class,
                     String.class,
                     ContentValues.class,
@@ -113,87 +182,50 @@ public final class HookEntry implements IXposedHookLoadPackage {
                     new XC_MethodHook() {
                         @Override
                         protected void afterHookedMethod(MethodHookParam param) {
-                            handleInsert(param);
+                            final Object database = param.thisObject;
+                            final Object[] arguments = param.args.clone();
+                            if (arguments.length > 2 && arguments[2] instanceof ContentValues) {
+                                arguments[2] = new ContentValues((ContentValues) arguments[2]);
+                            }
+                            if (arguments.length > 0 && "message".equals(arguments[0])) {
+                                final RuntimeAccount sourceAccount = CURRENT_ACCOUNT;
+                                INSERT_REPORTER.execute(new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        handleInsert(database, arguments, sourceAccount);
+                                    }
+                                });
+                            }
                         }
                     });
-            hookDatabaseCaptureMethods(sqliteDatabase);
-            log("hooked WeChat WCDB access methods");
-            if (mainProcess) {
-                hookApplicationAttach(lpparam.classLoader);
-                hookWeChatApplication(lpparam.classLoader);
-            } else {
-                log("skip outbox worker in process " + lpparam.processName);
-            }
+            log("hooked WeChat WCDB access methods via "
+                    + targets.observationClass + "#" + targets.observationMethod);
+            hookApplicationAttach(lpparam.classLoader);
+            hookWeChatApplication(lpparam.classLoader, targets);
+            hookForeground();
+            registerScreenStateReceiver();
         } catch (Throwable t) {
             log("hook failed: " + t);
+            reportHookFailureLater("hook failed: " + t);
         }
     }
 
-    private static void hookDatabaseCaptureMethods(Class<?> sqliteDatabase) {
-        for (Method method : sqliteDatabase.getDeclaredMethods()) {
-            String name = method.getName();
-            if (!shouldHookDatabaseMethod(name) || Modifier.isStatic(method.getModifiers())) {
-                continue;
-            }
-            try {
-                method.setAccessible(true);
-                XposedBridge.hookMethod(method, new XC_MethodHook() {
-                    @Override
-                    protected void beforeHookedMethod(MethodHookParam param) {
-                        captureDatabaseFromArgs(param.thisObject, param.args);
-                    }
-
-                    @Override
-                    protected void afterHookedMethod(MethodHookParam param) {
-                        captureDatabaseFromArgs(param.thisObject, param.args);
-                    }
-                });
-            } catch (Throwable t) {
-                log("hook db method " + name + " failed: " + shortError(t));
-            }
+    /**
+     * Hook targets for this run, falling back to the built-in defaults.
+     *
+     * <p>An override is honoured only when it declares this exact WeChat build, so
+     * a stale config can never redirect a working hook onto a wrong class.
+     */
+    private static HookTargets resolveHookTargets() {
+        try {
+            BridgeConfig config = BridgeConfig.load(bridgeContext());
+            HookTargets targets = config.hookTargets(wechatVersion());
+            log("hook targets: " + targets.describe());
+            return targets;
+        } catch (Throwable t) {
+            log("hook target resolve failed, using built-in targets: " + shortError(t));
+            return HookTargets.defaults();
         }
-    }
-
-    private static boolean shouldHookDatabaseMethod(String name) {
-        return "rawQuery".equals(name)
-                || "rawQueryWithFactory".equals(name)
-                || "query".equals(name)
-                || "queryWithFactory".equals(name)
-                || "insert".equals(name)
-                || "insertOrThrow".equals(name)
-                || "replace".equals(name)
-                || "replaceOrThrow".equals(name)
-                || "update".equals(name)
-                || "updateWithOnConflict".equals(name)
-                || "delete".equals(name);
-    }
-
-    private static void captureDatabaseFromArgs(Object db, Object[] args) {
-        if (db == null || args == null) {
-            return;
-        }
-        for (Object arg : args) {
-            if (arg instanceof String && looksLikeContactOrMessageAccess((String) arg)) {
-                if (LAST_DATABASE != db) {
-                    LAST_DATABASE = db;
-                    log("captured WeChat database from " + shorten((String) arg, 80));
-                }
-                return;
-            }
-        }
-    }
-
-    private static boolean looksLikeContactOrMessageAccess(String value) {
-        if (isBlank(value)) {
-            return false;
-        }
-        String normalized = value.trim().toLowerCase(Locale.US);
-        return "message".equals(normalized)
-                || "rcontact".equals(normalized)
-                || normalized.contains(" from message")
-                || normalized.contains(" from rcontact")
-                || normalized.startsWith("select ") && normalized.contains("rcontact")
-                || normalized.startsWith("select ") && normalized.contains("message");
     }
 
     private static String shorten(String value, int maxLength) {
@@ -217,6 +249,7 @@ public final class HookEntry implements IXposedHookLoadPackage {
                                 ClassLoader runtimeLoader = param.thisObject == null ? null : param.thisObject.getClass().getClassLoader();
                                 log("Application.attach captured context; start outbox worker");
                                 startWorker(runtimeLoader == null ? classLoader : runtimeLoader);
+                                registerScreenStateReceiver();
                             }
                         }
                     });
@@ -226,12 +259,12 @@ public final class HookEntry implements IXposedHookLoadPackage {
         }
     }
 
-    private static void hookWeChatApplication(final ClassLoader classLoader) {
+    private static void hookWeChatApplication(final ClassLoader classLoader, final HookTargets targets) {
         try {
             XposedHelpers.findAndHookMethod(
-                    "com.tencent.mm.app.MMApplicationLike",
+                    targets.appClass,
                     classLoader,
-                    "onBaseContextAttached",
+                    targets.appAttachMethod,
                     Context.class,
                     new XC_MethodHook() {
                         @Override
@@ -245,9 +278,9 @@ public final class HookEntry implements IXposedHookLoadPackage {
                         }
                     });
             XposedHelpers.findAndHookMethod(
-                    "com.tencent.mm.app.MMApplicationLike",
+                    targets.appClass,
                     classLoader,
-                    "onCreate",
+                    targets.appCreateMethod,
                     new XC_MethodHook() {
                         @Override
                         protected void afterHookedMethod(MethodHookParam param) {
@@ -268,6 +301,85 @@ public final class HookEntry implements IXposedHookLoadPackage {
         }
     }
 
+    /**
+     * Detects the user opening WeChat on this phone: the number of started
+     * activities in the main process goes from 0 to 1. Configuration changes stop
+     * and start activities within milliseconds, so short gaps are ignored.
+     */
+    private static void hookForeground() {
+        try {
+            XposedHelpers.findAndHookMethod(Activity.class, "onStart", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    if (STARTED_ACTIVITIES.incrementAndGet() != 1) {
+                        return;
+                    }
+                    long now = System.currentTimeMillis();
+                    long since = BACKGROUND_SINCE;
+                    if (since == 0L || now - since >= FOREGROUND_DEBOUNCE_MS) {
+                        ROLE.onForeground(now);
+                        if (ROLE.isStandby()) {
+                            log("WeChat opened on a standby phone; claiming the device binding");
+                        }
+                    }
+                }
+            });
+            XposedHelpers.findAndHookMethod(Activity.class, "onStop", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    if (STARTED_ACTIVITIES.decrementAndGet() <= 0) {
+                        STARTED_ACTIVITIES.set(0);
+                        BACKGROUND_SINCE = System.currentTimeMillis();
+                    }
+                }
+            });
+            log("hooked WeChat foreground transitions");
+        } catch (Throwable t) {
+            log("hook foreground transitions failed: " + t);
+        }
+    }
+
+    /**
+     * Watches screen state so an idle phone polls less.
+     *
+     * <p>Messages arrive through the database insert hook, so a slower poll loop
+     * only delays reconciliation. The receiver is registered from inside the hooked
+     * process, for that process alone.
+     */
+    private static void registerScreenStateReceiver() {
+        Context context = APP_CONTEXT;
+        if (context == null || !SCREEN_RECEIVER_REGISTERED.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            IntentFilter filter = new IntentFilter();
+            filter.addAction(Intent.ACTION_SCREEN_ON);
+            filter.addAction(Intent.ACTION_SCREEN_OFF);
+            BroadcastReceiver receiver = new BroadcastReceiver() {
+                @Override
+                public void onReceive(Context ignored, Intent intent) {
+                    String action = intent == null ? null : intent.getAction();
+                    if (Intent.ACTION_SCREEN_ON.equals(action)) {
+                        SCREEN_PACING.onScreenOn();
+                        log("screen on; resume the configured poll interval");
+                    } else if (Intent.ACTION_SCREEN_OFF.equals(action)) {
+                        SCREEN_PACING.onScreenOff();
+                        log("screen off; idle pacing " + SCREEN_PACING.describe());
+                    }
+                }
+            };
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                context.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED);
+            } else {
+                context.registerReceiver(receiver, filter);
+            }
+            log("screen state receiver registered");
+        } catch (Throwable t) {
+            SCREEN_RECEIVER_REGISTERED.set(false);
+            log("screen state receiver registration failed: " + shortError(t));
+        }
+    }
+
     private static void startDelayedWorker(final ClassLoader classLoader, final long delayMs) {
         Thread thread = new Thread(new Runnable() {
             @Override
@@ -283,20 +395,17 @@ public final class HookEntry implements IXposedHookLoadPackage {
         thread.start();
     }
 
-    private static void handleInsert(XC_MethodHook.MethodHookParam param) {
+    private static void handleInsert(Object database, Object[] arguments, RuntimeAccount sourceAccount) {
         try {
-            String table = stringArg(param.args, 0);
-            if (param.thisObject != null && ("message".equals(table) || "rcontact".equals(table))) {
-                LAST_DATABASE = param.thisObject;
-            }
+            String table = stringArg(arguments, 0);
             if (!"message".equals(table)) {
                 return;
             }
-            if (!(param.args[2] instanceof ContentValues)) {
+            if (!(arguments[2] instanceof ContentValues)) {
                 return;
             }
 
-            ContentValues values = (ContentValues) param.args[2];
+            ContentValues values = (ContentValues) arguments[2];
             String talker = values.getAsString("talker");
             String content = values.getAsString("content");
             Integer isSend = values.getAsInteger("isSend");
@@ -315,10 +424,14 @@ public final class HookEntry implements IXposedHookLoadPackage {
                 return;
             }
             long normalizedCreateTime = normalizeCreateTime(createTime);
-            if (!allowsHistoricalMessage(config, normalizedCreateTime)) {
+            if (!bindRuntimeIdentity(config)) {
                 return;
             }
-            if (!bindRuntimeIdentity(config)) {
+            if (sourceAccount == null || config.runtimeAccount != sourceAccount
+                    || !sourceAccount.ownsDatabase(databasePath(database))) {
+                return;
+            }
+            if (!allowsHistoricalMessage(config, normalizedCreateTime)) {
                 return;
             }
             if (!ensureRegistered(config)) {
@@ -327,17 +440,25 @@ public final class HookEntry implements IXposedHookLoadPackage {
 
             MessagePayload payload = buildMessagePayload(config, talker, content, isSend, msgId, createTime, messageType, imgPath);
             post(config, payload);
-            if (msgId != null && msgId > LAST_MESSAGE_ID) {
-                LAST_MESSAGE_ID = msgId;
-                MESSAGE_WATERMARK_READY = true;
-            }
+            // Only the ordered poll advances its watermark. A later successful
+            // hook upload must not skip earlier rows awaiting a network retry.
         } catch (Throwable t) {
             log("handle insert failed: " + t);
         }
     }
 
     private static void post(BridgeConfig config, MessagePayload payload) throws Exception {
-        postJson(config, "/webhook/lsposed/message", payload.toJson());
+        synchronized (ACCOUNT_UPLOAD_LOCK) {
+            if (!ensureRegistered(config)) {
+                throw new IllegalStateException("Account changed or registration is pending");
+            }
+            JSONObject response = new JSONObject(postJson(config, "/webhook/lsposed/message", payload.toJson()));
+            JSONObject result = response.optJSONObject("result");
+            if (result == null || !result.optBoolean("published", false)
+                    || !result.optString("persistence_error", "").isEmpty()) {
+                throw new IOException("Message persistence pending; retry from source database");
+            }
+        }
     }
 
     private static void startWorker(final ClassLoader classLoader) {
@@ -359,35 +480,42 @@ public final class HookEntry implements IXposedHookLoadPackage {
         WECHAT_CLASS_LOADER = classLoader;
         while (true) {
             BridgeConfig config = BridgeConfig.load(bridgeContext());
+            String stage = "startup";
             try {
                 reportCapabilities(classLoader);
                 if (config.enabled && !isBlank(config.baseUrl) && !isBlank(config.apiKey)) {
+                    reportStartupOnce(config);
+                    stage = "identity";
                     if (!bindRuntimeIdentity(config)) {
+                        reportDiagnostic(config, "identity", "current WeChat account unavailable: " + LAST_ACCOUNT_ERROR);
                         if (!sleepOnce(Math.max(3000L, config.pollIntervalMs))) {
                             return;
                         }
                         continue;
                     }
+                    stage = "register";
                     if (!ensureRegistered(config)) {
+                        String problem = LAST_REGISTER_PROBLEM;
+                        if (!isBlank(problem)) {
+                            reportDiagnostic(config, "register", problem);
+                        }
                         if (!sleepOnce(Math.max(3000L, config.pollIntervalMs))) {
                             return;
                         }
                         continue;
                     }
-                    if (!isWeChatReadyForSend(classLoader)) {
-                        log("WeChat send stack not ready; skip outbox poll");
-                        if (!sleepOnce(Math.max(5000L, config.pollIntervalMs))) {
-                            return;
-                        }
-                        continue;
-                    }
+                    stage = "contacts";
                     syncContactsIfDue(config);
+                    stage = "poll";
                     pollMessagesIfDue(config);
+                } else if (config.enabled && !isBlank(config.baseUrl)) {
+                    reportDiagnostic(config, "config", "api key not configured");
                 }
             } catch (Throwable t) {
                 log("worker failed: " + t);
+                reportDiagnostic(config, stage, String.valueOf(t));
             }
-            if (!sleepOnce(Math.max(1000L, config.pollIntervalMs))) {
+            if (!sleepPaced(Math.max(1000L, config.pollIntervalMs), config.screenOffMinDelayMs)) {
                 return;
             }
         }
@@ -405,40 +533,174 @@ public final class HookEntry implements IXposedHookLoadPackage {
         }, "wechat-observatory-outbox");
         thread.setDaemon(true);
         thread.start();
+        startOutboxWatchdog();
     }
 
     private static void runOutboxWorker(ClassLoader classLoader) {
+        OutboxLoopTelemetry telemetry = new OutboxLoopTelemetry(OUTBOX_TELEMETRY_WINDOW_MS);
+        int consecutiveFailures = 0;
+        long lastSleepMs = 0L;
         while (true) {
+            long roundAt = System.currentTimeMillis();
             BridgeConfig config = BridgeConfig.load(bridgeContext());
+            noteOutboxStage("loop");
+            updateOutboxWakeLock(SCREEN_PACING.isScreenOn(),
+                    config.enabled && !isBlank(config.baseUrl) && !isBlank(config.apiKey));
+            boolean completedOutboxItem = false;
+            boolean failed = false;
+            long fetchMs = 0L;
+            long registerMs = 0L;
+            int taskCount = 0;
             try {
                 if (config.enabled && !isBlank(config.baseUrl) && !isBlank(config.apiKey)) {
                     if (!bindRuntimeIdentity(config)) {
-                        if (!sleepOnce(Math.max(3000L, config.pollIntervalMs))) {
+                        telemetry.round(roundAt, 0L, 0, true, lastSleepMs, 0L);
+                        reportLoopTelemetry(telemetry, config, consecutiveFailures);
+                        lastSleepMs = Math.max(3000L, config.pollIntervalMs);
+                        if (!sleepOnce(lastSleepMs)) {
                             return;
                         }
                         continue;
                     }
-                    if (!ensureRegistered(config)) {
-                        if (!sleepOnce(Math.max(3000L, config.pollIntervalMs))) {
+                    long registerStarted = System.currentTimeMillis();
+                    boolean registered = ensureRegistered(config);
+                    registerMs = System.currentTimeMillis() - registerStarted;
+                    if (!registered) {
+                        telemetry.round(roundAt, 0L, 0, true, lastSleepMs, registerMs);
+                        reportLoopTelemetry(telemetry, config, consecutiveFailures);
+                        lastSleepMs = Math.max(3000L, config.pollIntervalMs);
+                        if (!sleepOnce(lastSleepMs)) {
                             return;
                         }
                         continue;
                     }
-                    if (!isWeChatReadyForSend(classLoader)) {
+                    WECHAT_READY = isWeChatReadyForSend(classLoader);
+                    if (!WECHAT_READY) {
                         log("WeChat send stack not ready; skip outbox delivery");
                     } else if (!config.outboxWebSocketEnabled) {
-                        // Polling keeps each request bound to the latest wxid.
-                        pollOutbox(config, classLoader);
+                        // A completed ACK releases the next queued item immediately.
+                        noteOutboxStage("poll");
+                        long fetchStarted = System.currentTimeMillis();
+                        completedOutboxItem = pollOutbox(config, classLoader);
+                        fetchMs = System.currentTimeMillis() - fetchStarted;
+                        noteOutboxStage("idle");
                     } else if (!runOutboxWebSocket(config, classLoader)) {
-                        pollOutbox(config, classLoader);
+                        noteOutboxStage("poll");
+                        long fetchStarted = System.currentTimeMillis();
+                        completedOutboxItem = pollOutbox(config, classLoader);
+                        fetchMs = System.currentTimeMillis() - fetchStarted;
+                        noteOutboxStage("idle");
+                    }
+                    if (completedOutboxItem) {
+                        taskCount = 1;
                     }
                 }
             } catch (Throwable t) {
-                log("outbox worker failed: " + t);
+                failed = true;
+                consecutiveFailures++;
+                log("outbox worker failed (" + consecutiveFailures + " in a row): " + t);
+                reportDiagnostic(config, "outbox-worker", String.valueOf(t));
             }
-            if (!sleepOnce(Math.max(1000L, config.pollIntervalMs))) {
+            telemetry.round(roundAt, fetchMs, taskCount, failed, lastSleepMs, registerMs);
+            if (fetchMs >= OUTBOX_SLOW_FETCH_MS) {
+                reportDiagnostic(config, "outbox-slow", "fetch_ms=" + fetchMs
+                        + " screen=" + (SCREEN_PACING.isScreenOn() ? "on" : "off")
+                        + " ws=" + (config.outboxWebSocketEnabled ? 1 : 0)
+                        + " floor_ms=" + config.screenOffMinDelayMs
+                        + " streak=" + consecutiveFailures);
+            }
+            reportLoopTelemetry(telemetry, config, consecutiveFailures);
+            if (failed) {
+                // A broken poll must retry in about a second. The screen-off floor
+                // exists to keep an idle radio quiet, not to stretch an error into
+                // the same 15 s gap that an idle phone already has.
+                long retry = Math.min(OUTBOX_FAILURE_RETRY_MAX_MS,
+                        OUTBOX_FAILURE_RETRY_MIN_MS * consecutiveFailures);
+                lastSleepMs = retry;
+                if (!sleepOnce(retry)) {
+                    return;
+                }
+                continue;
+            }
+            consecutiveFailures = 0;
+            long delay = OutboxDeliveryPacing.nextDelayMs(completedOutboxItem, config.pollIntervalMs);
+            lastSleepMs = delay;
+            if (delay > 0 && !sleepPaced(delay, config.screenOffMinDelayMs)) {
                 return;
             }
+        }
+    }
+
+    /**
+     * Uploads one pickup summary per window so a phone without adb still
+     * explains where its latency came from. The trailing {@code window=} token
+     * keeps consecutive summaries distinct for the reporter's repeat window.
+     */
+    private static void reportLoopTelemetry(OutboxLoopTelemetry telemetry, BridgeConfig config, int consecutiveFailures) {
+        long now = System.currentTimeMillis();
+        if (!telemetry.due(now)) {
+            return;
+        }
+        String summary = telemetry.summary(
+                SCREEN_PACING.isScreenOn(),
+                config.outboxWebSocketEnabled,
+                isOutboxWakeLockHeld(),
+                config.pollIntervalMs,
+                config.screenOffMinDelayMs,
+                consecutiveFailures);
+        reportDiagnostic(config, "outbox-loop", summary + " window=" + (now / 1000L));
+        telemetry.reset(now);
+    }
+
+    /**
+     * Holds a partial wake lock while the screen is off and delivery is enabled,
+     * and releases it when the phone is in use or the module is switched off, so
+     * a duty phone keeps polling through screen-off sleep without holding a lock
+     * during the hours a human is operating it.
+     */
+    private static void updateOutboxWakeLock(boolean screenOn, boolean deliveryEnabled) {
+        try {
+            Context context = bridgeContext();
+            if (context == null) {
+                return;
+            }
+            PowerManager power = (PowerManager) context.getSystemService(Context.POWER_SERVICE);
+            if (power == null) {
+                return;
+            }
+            boolean hold = deliveryEnabled && !screenOn;
+            synchronized (HookEntry.class) {
+                if (OUTBOX_WAKE_LOCK == null) {
+                    OUTBOX_WAKE_LOCK = power.newWakeLock(
+                            PowerManager.PARTIAL_WAKE_LOCK, "wechat-observatory:outbox");
+                    OUTBOX_WAKE_LOCK.setReferenceCounted(false);
+                }
+                if (hold && !OUTBOX_WAKE_LOCK.isHeld()) {
+                    // Timeout-bounded: the next round renews it, a stuck thread
+                    // lets it lapse instead of pinning the CPU indefinitely.
+                    OUTBOX_WAKE_LOCK.acquire(OUTBOX_WAKE_LOCK_TIMEOUT_MS);
+                    log("outbox wake lock held (screen off, renewed every round)");
+                } else if (!hold && OUTBOX_WAKE_LOCK.isHeld()) {
+                    OUTBOX_WAKE_LOCK.release();
+                    log("outbox wake lock released (screen on or delivery disabled)");
+                }
+            }
+        } catch (Throwable t) {
+            // A refused wake lock must not stop delivery; log at most every 5 min.
+            long now = System.currentTimeMillis();
+            if (now - LAST_OUTBOX_WAKE_LOCK_ERROR_AT >= OUTBOX_WAKE_LOCK_ERROR_INTERVAL_MS) {
+                LAST_OUTBOX_WAKE_LOCK_ERROR_AT = now;
+                log("outbox wake lock unavailable: " + shortError(t));
+            }
+        }
+    }
+
+    private static boolean isOutboxWakeLockHeld() {
+        try {
+            PowerManager.WakeLock lock = OUTBOX_WAKE_LOCK;
+            return lock != null && lock.isHeld();
+        } catch (Throwable ignored) {
+            return false;
         }
     }
 
@@ -450,6 +712,31 @@ public final class HookEntry implements IXposedHookLoadPackage {
             Thread.currentThread().interrupt();
             return false;
         }
+    }
+
+    /**
+     * Sleeps one paced delay, served in slices so a screen-on transition shortens
+     * the wait instead of being noticed only after the whole idle delay.
+     */
+    private static boolean sleepPaced(long baseDelayMs, long screenOffMinDelayMs) {
+        if (SCREEN_PACING.consumeWakeRequest()) {
+            return true;
+        }
+        long remaining = SCREEN_PACING.paceDelay(baseDelayMs, screenOffMinDelayMs);
+        while (remaining > 0L) {
+            long slice = ScreenAwarePacing.nextSlice(remaining);
+            if (slice <= 0L) {
+                return true;
+            }
+            if (!sleepOnce(slice)) {
+                return false;
+            }
+            remaining -= slice;
+            if (SCREEN_PACING.consumeWakeRequest()) {
+                return true;
+            }
+        }
+        return true;
     }
 
     /**
@@ -467,6 +754,7 @@ public final class HookEntry implements IXposedHookLoadPackage {
         CAPABILITY_REPORTED = true;
         StringBuilder report = new StringBuilder("capability report: wechat=");
         report.append(wechatVersion());
+        report.append(" instance=").append(WeChatScope.describe(android.os.Process.myUid()));
         report.append(" observation=").append(checkObservation(classLoader));
         report.append(" identity=").append(isBlank(CURRENT_WXID) ? "pending" : "ok");
         report.append(" send.builder=").append(checkPath(classLoader,
@@ -483,7 +771,9 @@ public final class HookEntry implements IXposedHookLoadPackage {
                 new String[]{"tg3.t1", "rn3.u1"}));
         report.append(" bootstrap=").append(checkBootstrap(classLoader));
         report.append(" gates=").append(readinessDetail(classLoader));
-        log(report.toString());
+        report.append(" targets=").append(HOOK_TARGETS.describe());
+        LAST_CAPABILITY_REPORT = report.toString();
+        log(LAST_CAPABILITY_REPORT);
     }
 
     /** Why isWeChatReadyForSend() would pass or fail: registry slot and kernel flag. */
@@ -520,9 +810,16 @@ public final class HookEntry implements IXposedHookLoadPackage {
         return detail.toString();
     }
 
+    /**
+     * The running WeChat build as {@code <versionName>/<versionCode>}.
+     *
+     * <p>Falls back to the system context because hook targets are resolved during
+     * {@code handleLoadPackage}, before the WeChat application has attached and
+     * {@code APP_CONTEXT} is available.
+     */
     private static String wechatVersion() {
         try {
-            Context context = bridgeContext();
+            Context context = packageManagerContext();
             if (context == null) {
                 return "unknown";
             }
@@ -531,6 +828,28 @@ public final class HookEntry implements IXposedHookLoadPackage {
         } catch (Throwable t) {
             return "unknown";
         }
+    }
+
+    private static Context packageManagerContext() {
+        Context context = bridgeContext();
+        if (context != null) {
+            return context;
+        }
+        try {
+            Class<?> activityThreadClass = Class.forName("android.app.ActivityThread");
+            Method currentThread = activityThreadClass.getDeclaredMethod("currentActivityThread");
+            Object thread = currentThread.invoke(null);
+            if (thread == null) {
+                return null;
+            }
+            Method getSystemContext = activityThreadClass.getDeclaredMethod("getSystemContext");
+            Object value = getSystemContext.invoke(thread);
+            if (value instanceof Context) {
+                return (Context) value;
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
     }
 
     private static String checkObservation(ClassLoader classLoader) {
@@ -830,160 +1149,153 @@ public final class HookEntry implements IXposedHookLoadPackage {
         return result instanceof Boolean && (Boolean) result;
     }
 
-    private static boolean bindRuntimeIdentity(BridgeConfig config) {
-        String wxid = "";
-        String nickname = "";
-        // WeChat can keep the module process alive while replacing its account
-        // database. Always rescan the active database set before using the
-        // cached handle, otherwise a switched account can inherit the old wxid.
-        Object db = findContactDatabaseOnMainThread(config);
-        if (db == null) {
-            db = LAST_DATABASE;
-        } else if (LAST_DATABASE != db) {
-            log("runtime database changed path=" + databasePath(db));
-            LAST_DATABASE = db;
-        }
-        WeChatIdentity identity = readWeChatIdentity(db);
-        wxid = identity.wxid;
-        nickname = identity.nickname;
-        if (isBlank(wxid)) {
-            wxid = CURRENT_WXID;
-        }
-        if (isBlank(nickname) && !isBlank(wxid)) {
-            nickname = readSingleString(db,
-                    "SELECT nickname FROM rcontact WHERE username = ? LIMIT 1",
-                    new String[]{wxid});
-        }
-        if (isBlank(nickname)) {
-            nickname = CURRENT_NICKNAME;
-        }
-        if (isBlank(wxid)) {
-            log("runtime identity not ready: current wxid cannot be detected yet");
+    private static boolean bindRuntimeIdentity(final BridgeConfig config) {
+        try {
+            return callOnMainThread(new Callable<Boolean>() {
+                @Override
+                public Boolean call() throws Exception {
+                    RuntimeAccount detected;
+                    try {
+                        detected = resolveCurrentAccount();
+                    } catch (Exception e) {
+                        // Only the serialized main-thread resolver invalidates a binding.
+                        // A delayed worker failure must not clear a newer successful one.
+                        // Short read failures (kernel busy, WeChat restarting its UI) keep
+                        // the session so the server does not see a new generation and
+                        // cancel queued replies; a persistent failure drops the binding.
+                        if (ROLE.identityFailed(System.currentTimeMillis())) {
+                            CURRENT_ACCOUNT = null;
+                            CURRENT_WXID = "";
+                        }
+                        throw e;
+                    }
+                    ROLE.identityResolved();
+                    RuntimeAccount account = CURRENT_ACCOUNT;
+                    String target = config.baseUrl + "\n" + config.apiKey;
+                    if (!detected.sameLogin(account) || !target.equals(account.registrationTarget)) {
+                        account = detected;
+                        account.session = AccountSession.allocate(bridgeContext());
+                        account.registrationTarget = target;
+                        CURRENT_ACCOUNT = account;
+                        log("current WeChat account wxid=" + account.wxid
+                                + " nickname=" + account.nickname + " path=" + account.mainDatabasePath);
+                    }
+                    CURRENT_WXID = account.wxid;
+                    config.runtimeAccount = account;
+                    config.selfWxid = account.wxid;
+                    config.nickname = isBlank(detected.nickname) ? account.wxid : detected.nickname;
+                    return true;
+                }
+            });
+        } catch (Throwable t) {
+            LAST_ACCOUNT_ERROR = shortError(t);
+            if (System.currentTimeMillis() - LAST_ACCOUNT_ERROR_AT > 60000L) {
+                LAST_ACCOUNT_ERROR_AT = System.currentTimeMillis();
+                log("current account pending: " + shortError(t));
+            }
             return false;
         }
-        if (!isBlank(CURRENT_WXID) && !wxid.equals(CURRENT_WXID)) {
-            REGISTERED_KEY = "";
-            REGISTERED_DEVICE = "";
-            LAST_REGISTER_SUCCESS_AT = 0L;
-            log("wechat identity changed wxid=" + wxid);
-        }
-        CURRENT_WXID = wxid;
-        CURRENT_NICKNAME = nickname;
-        config.selfWxid = wxid;
-        config.nickname = isBlank(nickname) ? wxid : nickname;
-        return true;
     }
 
-    private static WeChatIdentity readWeChatIdentity(Object db) {
-        if (db == null) {
-            return new WeChatIdentity("", "");
+    private static RuntimeAccount resolveCurrentAccount() throws Exception {
+        ClassLoader loader = runtimeClassLoader(WECHAT_CLASS_LOADER == null
+                ? HookEntry.class.getClassLoader() : WECHAT_CLASS_LOADER);
+        return WeChatAccountResolver.resolve(loader);
+    }
+
+    private static boolean isCurrentAccount(final RuntimeAccount account) {
+        if (account == null || CURRENT_ACCOUNT != account) {
+            return false;
         }
-        String wxid = "";
-        String nickname = "";
-        String[][] candidates = new String[][]{
-                {"SELECT value FROM userinfo WHERE id=2 LIMIT 1", ""},
-                {"SELECT value FROM userinfo WHERE id=42 LIMIT 1", ""},
-                {"SELECT value FROM userinfo WHERE id=4 LIMIT 1", "nickname"},
-                {"SELECT value FROM userinfo WHERE id=5 LIMIT 1", "nickname"},
-                {"SELECT value FROM userinfo WHERE id=6 LIMIT 1", "nickname"}
-        };
-        for (String[] candidate : candidates) {
-            String value = readSingleString(db, candidate[0]);
-            if (isBlank(value)) {
-                continue;
-            }
-            if ("nickname".equals(candidate[1])) {
-                if (isBlank(nickname)) {
-                    nickname = value;
+        try {
+            return callOnMainThread(new Callable<Boolean>() {
+                @Override
+                public Boolean call() throws Exception {
+                    return CURRENT_ACCOUNT == account && account.sameLogin(resolveCurrentAccount());
                 }
-                continue;
-            }
-            if (looksLikeAccountId(value)) {
-                wxid = value;
-                break;
-            }
-        }
-        return new WeChatIdentity(wxid, nickname);
-    }
-
-    private static String readSingleString(Object db, String sql) {
-        Object cursor = null;
-        try {
-            cursor = rawQuery(db, sql, new String[]{});
-            if (cursor == null) {
-                return "";
-            }
-            Method moveToFirst = findNoArgMethod(cursor.getClass(), "moveToFirst");
-            if (Boolean.TRUE.equals(moveToFirst.invoke(cursor))) {
-                return stringColumn(cursor, 0);
-            }
-        } catch (Throwable ignored) {
-            // WeChat database schemas vary between versions; try the next candidate.
-        } finally {
-            closeQuietly(cursor);
-        }
-        return "";
-    }
-
-    private static String readSingleString(Object db, String sql, String[] args) {
-        Object cursor = null;
-        try {
-            cursor = rawQuery(db, sql, args == null ? new String[]{} : args);
-            if (cursor == null) {
-                return "";
-            }
-            Method moveToFirst = findNoArgMethod(cursor.getClass(), "moveToFirst");
-            if (Boolean.TRUE.equals(moveToFirst.invoke(cursor))) {
-                return stringColumn(cursor, 0);
-            }
-        } catch (Throwable ignored) {
-            // WeChat database schemas vary between versions; keep the wxid fallback.
-        } finally {
-            closeQuietly(cursor);
-        }
-        return "";
-    }
-
-    private static final class WeChatIdentity {
-        final String wxid;
-        final String nickname;
-
-        WeChatIdentity(String wxid, String nickname) {
-            this.wxid = wxid == null ? "" : wxid.trim();
-            this.nickname = nickname == null ? "" : nickname.trim();
+            });
+        } catch (Throwable t) {
+            return false;
         }
     }
 
     private static boolean ensureRegistered(BridgeConfig config) throws Exception {
-        if (isBlank(config.apiKey) || isBlank(config.selfWxid)) {
-            return false;
-        }
-        String key = config.apiKey + "\n" + config.selfWxid + "\n" + config.signature;
-        long now = System.currentTimeMillis();
-        if (key.equals(REGISTERED_KEY) && !isBlank(REGISTERED_DEVICE)) {
-            config.device = REGISTERED_DEVICE;
-            if (now - LAST_REGISTER_SUCCESS_AT < 60000L) {
-                return true;
+        synchronized (ACCOUNT_UPLOAD_LOCK) {
+            if (!isCurrentAccount(config.runtimeAccount)) {
+                LAST_REGISTER_PROBLEM = "WeChat account changed before registration";
+                return false;
             }
+            if (isBlank(config.apiKey) || isBlank(config.selfWxid)) {
+                LAST_REGISTER_PROBLEM = isBlank(config.apiKey) ? "api key not configured" : "own wxid unavailable";
+                return false;
+            }
+            String key = config.apiKey + "\n" + config.selfWxid + "\n" + config.signature + "\n" + config.runtimeAccount.session.id;
+            long now = System.currentTimeMillis();
+            // A 409 elsewhere means another phone may own the binding now: ask again.
+            if (FORCE_REREGISTER) {
+                FORCE_REREGISTER = false;
+                REGISTERED_KEY = "";
+            }
+            String takeover = ROLE.takeoverFor(now);
+            if (!ROLE.isStandby() && key.equals(REGISTERED_KEY) && !isBlank(REGISTERED_DEVICE)) {
+                config.device = REGISTERED_DEVICE;
+                if (now - LAST_REGISTER_SUCCESS_AT < 60000L) {
+                    return true;
+                }
+            }
+            // The user just opened WeChat on a standby phone: claim without pacing.
+            if (isBlank(takeover) && now - LAST_REGISTER_ATTEMPT_AT < 5000L) {
+                return false;
+            }
+            LAST_REGISTER_ATTEMPT_AT = now;
+            return registerModule(config, key, takeover);
         }
-        if (now - LAST_REGISTER_ATTEMPT_AT < 5000L) {
-            return false;
-        }
-        LAST_REGISTER_ATTEMPT_AT = now;
-        return registerModule(config, key);
     }
 
-    private static boolean registerModule(BridgeConfig config, String key) throws Exception {
+    private static boolean registerModule(BridgeConfig config, String key, String takeover) throws Exception {
         if (isBlank(config.apiKey) || isBlank(config.selfWxid)) {
             return false;
         }
-        String body = "{"
-                + "\"api_key\":\"" + json(config.apiKey) + "\","
-                + "\"device\":\"" + json(config.device) + "\","
-                + "\"wxid\":\"" + json(config.selfWxid) + "\","
-                + "\"nickname\":\"" + json(config.nickname) + "\""
-                + "}";
-        String response = postJson(config, "/module/register", body);
+        RuntimeAccount runtimeAccount = config.runtimeAccount;
+        JSONObject registration = new JSONObject();
+        registration.put("api_key", config.apiKey);
+        registration.put("device", config.device);
+        registration.put("wxid", config.selfWxid);
+        registration.put("nickname", config.nickname);
+        registration.put("instance_id", runtimeAccount.session.instanceId);
+        registration.put("account_session", runtimeAccount.session.id);
+        registration.put("account_generation", runtimeAccount.session.generation);
+        if (!isBlank(takeover)) {
+            registration.put("takeover", takeover);
+        }
+        registration.put("device_model", deviceModel());
+        registration.put("android_version", android.os.Build.VERSION.RELEASE);
+        registration.put("wechat_version", wechatVersion());
+        registration.put("module_version", BuildConfig.VERSION_NAME + "/" + BuildConfig.VERSION_CODE);
+        String body = registration.toString();
+        String response;
+        try {
+            response = postJson(config, "/module/register", body);
+        } catch (IllegalStateException e) {
+            String message = String.valueOf(e.getMessage());
+            if (message.startsWith("bridge returned HTTP 409") && message.contains("\"device_standby\"")) {
+                if (!isBlank(takeover)) {
+                    ROLE.claimSent();
+                }
+                enterStandby(config, standbySummary(message));
+                return false;
+            }
+            if (message.startsWith("bridge returned HTTP 409") && message.contains("account session conflict")) {
+                // This session can never be accepted again (older generation, revoked
+                // credential or reused identity). A fresh generation recovers.
+                runtimeAccount.session = AccountSession.allocate(bridgeContext());
+                REGISTERED_KEY = "";
+                LAST_REGISTER_PROBLEM = "account session rejected by server; allocated a new session";
+                log(LAST_REGISTER_PROBLEM);
+                return false;
+            }
+            throw e;
+        }
         JSONObject root = new JSONObject(response);
         JSONObject result = root.optJSONObject("result");
         String device = "";
@@ -999,10 +1311,37 @@ public final class HookEntry implements IXposedHookLoadPackage {
                 }
             }
         }
-        if (isBlank(device)) {
-            log("module register response missing server device");
+        if (result == null || !runtimeAccount.session.acceptsEcho(
+                result.optString("account_session", ""), result.optLong("account_generation", 0))) {
+            log("module register pending: server account-session support required");
+            LAST_REGISTER_PROBLEM = "server did not confirm account session: " + shorten(response, 300);
             return false;
         }
+        if (!isBlank(takeover)) {
+            ROLE.claimSent();
+        }
+        if (!isCurrentAccount(runtimeAccount)) return false;
+        if (isBlank(device)) {
+            log("module register response missing server device");
+            LAST_REGISTER_PROBLEM = "register response missing server device";
+            return false;
+        }
+        DeviceRole.State previous = ROLE.enterActive();
+        String takeoverReason = result.optString("takeover", "");
+        if (previous == DeviceRole.State.STANDBY) {
+            // Never replay what arrived while another phone was serving this Key:
+            // restart message polling from now and refresh the contact snapshot.
+            runtimeAccount.resetMessageWatermark();
+            runtimeAccount.lastContactSyncAt = 0L;
+        }
+        if (previous != DeviceRole.State.ACTIVE) {
+            publishRoleStatus("active", device + (isBlank(takeoverReason) ? "" : " takeover=" + takeoverReason));
+        }
+        if (!isBlank(takeoverReason)) {
+            log("this phone took over device=" + device + " reason=" + takeoverReason);
+            showToast("微信网关：本机已接管 " + device);
+        }
+        LAST_REGISTER_PROBLEM = "";
         REGISTERED_KEY = key;
         REGISTERED_DEVICE = device;
         LAST_REGISTER_SUCCESS_AT = System.currentTimeMillis();
@@ -1011,72 +1350,159 @@ public final class HookEntry implements IXposedHookLoadPackage {
         return true;
     }
 
-    private static void syncContactsIfDue(BridgeConfig config) {
-        if (config.contactSyncIntervalMs <= 0L) {
-            return;
+    private static void enterStandby(BridgeConfig config, String summary) {
+        REGISTERED_KEY = "";
+        // Standby is a normal state, not a registration problem to diagnose.
+        LAST_REGISTER_PROBLEM = "";
+        if (ROLE.enterStandby(summary)) {
+            String who = isBlank(summary) ? "另一台手机" : summary;
+            log("this phone is on standby; active phone: " + who);
+            showToast("微信网关：本机待命中，" + who + " 正在使用该 Key。需要切到本机请在后台点“切到这台手机”。");
+            publishRoleStatus("standby", who);
         }
-        long now = System.currentTimeMillis();
-        if (now - LAST_CONTACT_SYNC_AT < config.contactSyncIntervalMs) {
-            return;
-        }
-        Object db = LAST_DATABASE;
-        if (db == null) {
-            db = findContactDatabaseOnMainThread(config);
-        }
-        if (db == null) {
-            if (now - LAST_CONTACT_SYNC_SKIP_LOG_AT > 60000L) {
-                LAST_CONTACT_SYNC_SKIP_LOG_AT = now;
-                log("contact sync skipped: WeChat database not captured yet");
+    }
+
+    /** Builds "model（nickname）" from a device_standby response body. */
+    static String standbySummary(String message) {
+        try {
+            int start = message.indexOf('{');
+            if (start < 0) {
+                return "";
             }
+            JSONObject active = new JSONObject(message.substring(start)).optJSONObject("active");
+            if (active == null) {
+                return "";
+            }
+            String model = active.optString("device_model", "");
+            if (isBlank(model)) {
+                String shortId = active.optString("short_id", "");
+                model = "另一台手机" + (isBlank(shortId) ? "" : " #" + shortId);
+            }
+            String name = active.optString("wechat_nickname", "");
+            if (isBlank(name)) {
+                name = active.optString("owner_wxid", "");
+            }
+            return isBlank(name) ? model : model + "（" + name + "）";
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    private static String deviceModel() {
+        String manufacturer = android.os.Build.MANUFACTURER == null ? "" : android.os.Build.MANUFACTURER.trim();
+        String model = android.os.Build.MODEL == null ? "" : android.os.Build.MODEL.trim();
+        if (model.toLowerCase(Locale.US).startsWith(manufacturer.toLowerCase(Locale.US))) {
+            return model;
+        }
+        return (manufacturer + " " + model).trim();
+    }
+
+    private static void noteConflictStatus(String path, int status) {
+        if (status == 409 && path != null && !path.startsWith("/module/register") && !path.startsWith("/module/diagnostics")) {
+            FORCE_REREGISTER = true;
+        }
+    }
+
+    private static void showToast(final String text) {
+        final Context context = bridgeContext();
+        if (context == null) {
             return;
         }
-        LAST_CONTACT_SYNC_AT = now;
+        new Handler(Looper.getMainLooper()).post(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    Toast.makeText(context, text, Toast.LENGTH_LONG).show();
+                } catch (Throwable ignored) {
+                    // A toast is only a hint; never disturb WeChat.
+                }
+            }
+        });
+    }
+
+    /** Lets the module settings page show "active" or "standby" for this phone. */
+    private static void publishRoleStatus(String state, String detail) {
+        Context context = bridgeContext();
+        if (context == null) {
+            return;
+        }
+        try {
+            ContentValues values = new ContentValues();
+            values.put("state", state);
+            values.put("detail", detail == null ? "" : detail);
+            values.put("updated_at", System.currentTimeMillis());
+            context.getContentResolver().update(Uri.parse(STATUS_PROVIDER_URI), values, null, null);
+        } catch (Throwable t) {
+            log("publish module status failed: " + shortError(t));
+        }
+    }
+
+    private static void syncContactsIfDue(BridgeConfig config) {
+        RuntimeAccount account = config.runtimeAccount;
+        long now = System.currentTimeMillis();
+        if (account == null || config.contactSyncIntervalMs <= 0L
+                || now - account.lastContactSyncAt < config.contactSyncIntervalMs) {
+            return;
+        }
+        Object db = findAccountDatabase(account, true);
+        if (db == null) {
+            noteOutboxStage("contacts-db-missing");
+            return;
+        }
         try {
             JSONArray contacts = readContacts(db, config);
             if (contacts.length() == 0) {
-                log("contact sync skipped: no friend contacts read");
+                account.contactDatabase = null;
+                logAccountScan("current account contact snapshot pending path=" + databasePath(db));
                 return;
             }
             JSONObject body = new JSONObject();
             body.put("api_key", config.apiKey);
             body.put("device", config.device);
-            body.put("wxid", config.selfWxid);
+            body.put("wxid", account.wxid);
+            body.put("account_session", account.session.id);
             body.put("complete", true);
             body.put("contacts", contacts);
-            postJson(config, "/module/contacts/snapshot", body.toString());
-            log("contact sync uploaded count=" + contacts.length()
-                    + " includeChatrooms=" + config.includeChatrooms);
+            synchronized (ACCOUNT_UPLOAD_LOCK) {
+                if (!ensureRegistered(config)) {
+                    return;
+                }
+                noteOutboxStage("contacts");
+                postJson(config, "/module/contacts/snapshot", body.toString());
+                noteOutboxStage("idle");
+                account.lastContactSyncAt = now;
+            }
+            log("contact sync uploaded count=" + contacts.length() + " wxid=" + account.wxid);
         } catch (Throwable t) {
-            log("contact sync failed: " + shortError(t));
+            account.contactDatabase = null;
+            logAccountScan("contact sync pending: " + shortError(t));
         }
     }
 
     private static void pollMessagesIfDue(BridgeConfig config) {
+        RuntimeAccount account = config.runtimeAccount;
         long now = System.currentTimeMillis();
-        if (now - LAST_MESSAGE_POLL_AT < Math.max(1000L, config.pollIntervalMs)) {
+        if (account == null || now - account.lastMessagePollAt < Math.max(1000L, config.pollIntervalMs)) {
             return;
         }
-        LAST_MESSAGE_POLL_AT = now;
-        Object db = LAST_DATABASE;
-        if (db == null) {
-            db = findContactDatabaseOnMainThread(config);
-        }
+        account.lastMessagePollAt = now;
+        Object db = findAccountDatabase(account, false);
         if (db == null) {
             return;
         }
         try {
-            if (!MESSAGE_WATERMARK_READY) {
-                LAST_MESSAGE_ID = readMaxMessageId(db);
-                MESSAGE_WATERMARK_READY = true;
-                log("message poll watermark initialized msgId=" + LAST_MESSAGE_ID);
+            if (!account.watermarkReady()) {
+                account.initializeWatermark(readMaxMessageId(db));
+                log("message watermark initialized wxid=" + account.wxid + " msgId=" + account.messageWatermark());
                 return;
             }
             int count = pollNewMessages(db, config);
             if (count > 0) {
-                log("message poll uploaded count=" + count + " lastMsgId=" + LAST_MESSAGE_ID);
+                log("message poll uploaded count=" + count + " wxid=" + account.wxid);
             }
         } catch (Throwable t) {
-            log("message poll failed: " + shortError(t));
+            account.messageDatabase = null;
+            logAccountScan("message poll pending: " + shortError(t));
         }
     }
 
@@ -1097,6 +1523,7 @@ public final class HookEntry implements IXposedHookLoadPackage {
     }
 
     private static int pollNewMessages(Object db, BridgeConfig config) throws Exception {
+        RuntimeAccount account = config.runtimeAccount;
         boolean hasMediaHint = true;
         Object cursor;
         try {
@@ -1105,7 +1532,7 @@ public final class HookEntry implements IXposedHookLoadPackage {
                     + "FROM message "
                     + "WHERE msgId > ? AND talker IS NOT NULL AND talker <> '' "
                     + "ORDER BY msgId ASC "
-                    + "LIMIT 50", new String[]{String.valueOf(LAST_MESSAGE_ID)});
+                    + "LIMIT 50", new String[]{String.valueOf(account.messageWatermark())});
         } catch (Throwable t) {
             hasMediaHint = false;
             cursor = rawQuery(db, ""
@@ -1113,7 +1540,7 @@ public final class HookEntry implements IXposedHookLoadPackage {
                     + "FROM message "
                     + "WHERE msgId > ? AND talker IS NOT NULL AND talker <> '' "
                     + "ORDER BY msgId ASC "
-                    + "LIMIT 50", new String[]{String.valueOf(LAST_MESSAGE_ID)});
+                    + "LIMIT 50", new String[]{String.valueOf(account.messageWatermark())});
         }
         if (cursor == null) {
             return 0;
@@ -1123,26 +1550,27 @@ public final class HookEntry implements IXposedHookLoadPackage {
             Method moveToNext = findNoArgMethod(cursor.getClass(), "moveToNext");
             while (Boolean.TRUE.equals(moveToNext.invoke(cursor))) {
                 long msgId = longColumn(cursor, 0);
-                if (msgId <= LAST_MESSAGE_ID) {
+                if (msgId <= account.messageWatermark()) {
                     continue;
                 }
-                LAST_MESSAGE_ID = msgId;
-
+                if (!isCurrentAccount(account)) {
+                    return count;
+                }
                 String talker = stringColumn(cursor, 1);
                 String content = stringColumn(cursor, 2);
                 int isSend = intColumn(cursor, 3);
                 long createTime = normalizeCreateTime(longColumn(cursor, 4));
                 int type = intColumn(cursor, 5);
                 String imgPath = hasMediaHint ? stringColumn(cursor, 6) : "";
-                if (!shouldReportMessage(talker, content, type)) {
-                    continue;
-                }
-                if (!allowsHistoricalMessage(config, createTime)) {
+                if (!shouldReportMessage(talker, content, type)
+                        || !allowsHistoricalMessage(config, createTime)) {
+                    account.advanceWatermark(msgId);
                     continue;
                 }
 
                 MessagePayload payload = buildMessagePayload(config, talker, content, isSend == 1 ? Integer.valueOf(1) : Integer.valueOf(0), msgId, createTime, type <= 0 ? 1 : type, imgPath);
                 post(config, payload);
+                account.advanceWatermark(msgId);
                 count++;
             }
         } finally {
@@ -1179,6 +1607,8 @@ public final class HookEntry implements IXposedHookLoadPackage {
         payload.chatRecordId = msgId == null ? 0L : msgId;
         payload.apiKey = config.apiKey;
         payload.device = config.device;
+        payload.ownerWxid = config.runtimeAccount.wxid;
+        payload.accountSession = config.runtimeAccount.session.id;
         payload.chatId = normalizedTalker;
         payload.chatKind = chatroom ? "room" : "direct";
         payload.roomId = chatroom ? normalizedTalker : "";
@@ -1211,7 +1641,7 @@ public final class HookEntry implements IXposedHookLoadPackage {
         if (!config.mediaUploadEnabled) {
             return;
         }
-        File file = resolveMediaFile(type, mediaHint);
+        File file = resolveMediaFile(config.runtimeAccount, type, mediaHint);
         if (file == null || !file.isFile()) {
             return;
         }
@@ -1252,44 +1682,24 @@ public final class HookEntry implements IXposedHookLoadPackage {
         }
     }
 
-    private static File resolveMediaFile(int type, String mediaHint) {
+    private static File resolveMediaFile(RuntimeAccount account, int type, String mediaHint) {
+        if (account == null) {
+            return null;
+        }
         List<String> names = mediaCandidateNames(type, mediaHint);
         if (names.isEmpty()) {
             return null;
         }
         File direct = directMediaFile(mediaHint);
-        if (direct != null) {
+        if (direct != null && account.ownsDatabase(direct.getAbsolutePath())) {
             return direct;
         }
-        Context context = APP_CONTEXT;
-        if (context == null) {
-            Object app = currentApplication();
-            if (app instanceof Context) {
-                context = (Context) app;
-            }
-        }
-        if (context == null) {
-            return null;
-        }
-        File appRoot = context.getFilesDir() == null ? null : context.getFilesDir().getParentFile();
-        if (appRoot == null) {
-            return null;
-        }
-        File microMsg = new File(appRoot, "MicroMsg");
-        File[] profiles = microMsg.listFiles();
-        if (profiles == null) {
-            return null;
-        }
+        File profile = new File(account.directory);
         String[] roots = mediaSearchRoots(type);
-        for (File profile : profiles) {
-            if (profile == null || !profile.isDirectory()) {
-                continue;
-            }
-            for (String rootName : roots) {
-                File found = findNamedFile(new File(profile, rootName), names, 5, new int[]{0});
-                if (found != null) {
-                    return found;
-                }
+        for (String rootName : roots) {
+            File found = findNamedFile(new File(profile, rootName), names, 5, new int[]{0});
+            if (found != null && account.ownsDatabase(found.getAbsolutePath())) {
+                return found;
             }
         }
         return null;
@@ -1730,50 +2140,39 @@ public final class HookEntry implements IXposedHookLoadPackage {
                 || normalized.contains("_");
     }
 
-    /**
-     * Identity check for the logged-in account row.
-     *
-     * <p>WeChat 8.0.7x stores the current account identifier in
-     * {@code userinfo.id=2} as the account's WeChat ID (alias), for example
-     * {@code xiaodao390696}, when the account signs in with a WeChat ID and
-     * password instead of a wxid-style login. Such values do not satisfy
-     * {@link #looksLikeWxid(String)}, but they are the only stable account
-     * identity present in the database, so device registration must accept
-     * them. The stricter {@code looksLikeWxid} check stays in place for
-     * chatroom sender parsing, where accepting arbitrary text would corrupt
-     * message normalization.
-     */
-    private static boolean looksLikeAccountId(String value) {
-        if (looksLikeWxid(value)) {
-            return true;
-        }
-        if (isBlank(value)) {
-            return false;
-        }
-        String normalized = value.trim();
-        if (normalized.length() < 3 || normalized.length() > 64) {
-            return false;
-        }
-        for (int i = 0; i < normalized.length(); i++) {
-            char c = normalized.charAt(i);
-            boolean allowed = (c >= 'a' && c <= 'z')
-                    || (c >= 'A' && c <= 'Z')
-                    || (c >= '0' && c <= '9')
-                    || c == '_' || c == '-' || c == '.';
-            if (!allowed) {
-                return false;
-            }
-        }
-        return true;
-    }
-
     private static JSONArray readContacts(Object db, BridgeConfig config) throws Exception {
         int limit = ContactSnapshotPlan.outputLimit(config.contactSyncLimit);
-        Object cursor = rawQuery(db, ContactSnapshotPlan.CONTACT_QUERY, new String[0]);
         JSONArray out = new JSONArray();
         Set<String> seen = new HashSet<>();
+        appendContactRows(db, config, out, seen, limit);
+        Object[] databases = activeDatabases();
+        for (Object candidate : databases) {
+            if (candidate != db && out.length() < limit
+                    && config.runtimeAccount.ownsDatabase(databasePath(candidate))
+                    && supportsQuery(candidate, "SELECT username,nickname,conRemark,alias,type,verifyFlag FROM rcontact LIMIT 0")) {
+                appendContactRows(candidate, config, out, seen, limit);
+            }
+        }
+        if (config.includeChatrooms && out.length() < limit) {
+            appendChatroomContacts(db, out, seen, limit - out.length());
+            for (Object candidate : databases) {
+                if (out.length() >= limit) {
+                    break;
+                }
+                if (candidate != db && config.runtimeAccount.ownsDatabase(databasePath(candidate))
+                        && supportsQuery(candidate, "SELECT chatroomname FROM chatroom LIMIT 0")) {
+                    appendChatroomContacts(candidate, out, seen, limit - out.length());
+                }
+            }
+        }
+        return out;
+    }
+
+    private static void appendContactRows(Object db, BridgeConfig config, JSONArray out,
+                                          Set<String> seen, int limit) throws Exception {
+        Object cursor = rawQuery(db, ContactSnapshotPlan.CONTACT_QUERY, new String[0]);
         if (cursor == null) {
-            return out;
+            throw new IllegalStateException("Contact cursor is pending");
         }
         try {
             Method moveToNext = findNoArgMethod(cursor.getClass(), "moveToNext");
@@ -1802,13 +2201,6 @@ public final class HookEntry implements IXposedHookLoadPackage {
         } finally {
             closeQuietly(cursor);
         }
-        if (config.includeChatrooms && out.length() < limit) {
-            int added = appendChatroomContacts(db, out, seen, limit - out.length());
-            if (added == 0 && out.length() < limit) {
-                appendActiveDatabaseChatrooms(out, seen, limit - out.length());
-            }
-        }
-        return out;
     }
 
     private static int appendChatroomContacts(Object db, JSONArray out, Set<String> seen, int limit) {
@@ -1873,147 +2265,68 @@ public final class HookEntry implements IXposedHookLoadPackage {
         return added;
     }
 
-    private static void appendActiveDatabaseChatrooms(JSONArray out, Set<String> seen, int limit) {
-        if (limit <= 0) {
-            return;
+    private static Object findAccountDatabase(RuntimeAccount account, boolean contacts) {
+        if (!isCurrentAccount(account)) {
+            return null;
+        }
+        Object cached = contacts ? account.contactDatabase : account.messageDatabase;
+        String query = contacts
+                ? "SELECT username,nickname,conRemark,alias,type,verifyFlag FROM rcontact LIMIT 0"
+                : "SELECT msgId,talker,content,isSend,createTime,type FROM message LIMIT 0";
+        if (cached != null && account.ownsDatabase(databasePath(cached)) && supportsQuery(cached, query)) {
+            return cached;
         }
         try {
-            ClassLoader classLoader = WECHAT_CLASS_LOADER;
-            if (classLoader == null) {
-                classLoader = runtimeClassLoader(HookEntry.class.getClassLoader());
+            Object chosen = AccountDatabaseSelector.select(account, activeDatabases(),
+                    new AccountDatabaseSelector.Probe() {
+                        @Override public String path(Object database) {
+                            return databasePath(database);
+                        }
+                        @Override public boolean supports(Object database) {
+                            return supportsQuery(database, query);
+                        }
+                    });
+            if (contacts) {
+                account.contactDatabase = chosen;
             } else {
-                classLoader = runtimeClassLoader(classLoader);
+                account.messageDatabase = chosen;
             }
-            Class<?> dbClass = findClass(classLoader, "com.tencent.wcdb.database.SQLiteDatabase");
-            Field activeField = findField(dbClass, "sActiveDatabases");
-            Object active = activeField.get(null);
-            if (!(active instanceof Map)) {
-                return;
-            }
-            Object[] databases;
-            synchronized (active) {
-                databases = ((Map<?, ?>) active).keySet().toArray();
-            }
-            int total = 0;
-            for (Object candidate : databases) {
-                if (candidate == null || out.length() >= limit) {
-                    continue;
-                }
-                int added = appendChatroomContacts(candidate, out, seen, limit - out.length());
-                if (added > 0) {
-                    total += added;
-                    log("chatroom active database path=" + databasePath(candidate) + " added=" + added);
-                }
-            }
-            if (total == 0) {
-                log("chatroom active database scan found no rows dbCount=" + databases.length);
-            }
+            return chosen;
         } catch (Throwable t) {
-            log("chatroom active database scan failed: " + shortError(t));
-        }
-    }
-
-    private static Object findContactDatabase(BridgeConfig config) {
-        try {
-            ClassLoader classLoader = WECHAT_CLASS_LOADER;
-            if (classLoader == null) {
-                classLoader = runtimeClassLoader(HookEntry.class.getClassLoader());
-            } else {
-                classLoader = runtimeClassLoader(classLoader);
-            }
-            Class<?> dbClass = findClass(classLoader, "com.tencent.wcdb.database.SQLiteDatabase");
-            Field activeField = findField(dbClass, "sActiveDatabases");
-            Object active = activeField.get(null);
-            if (!(active instanceof Map)) {
-                return null;
-            }
-            Object[] databases;
-            synchronized (active) {
-                databases = ((Map<?, ?>) active).keySet().toArray();
-            }
-            boolean verboseScanLog = shouldLogContactScan();
-            if (verboseScanLog) {
-                log("contact database scan active db count=" + databases.length);
-            }
-            Object identityDatabase = null;
-            Object contactDatabase = null;
-            for (Object db : databases) {
-                if (db == null) {
-                    continue;
-                }
-                try {
-                    WeChatIdentity identity = readWeChatIdentity(db);
-                    if (!isBlank(identity.wxid)) {
-                        if (!isBlank(CURRENT_WXID) && !CURRENT_WXID.equals(identity.wxid)) {
-                            LAST_DATABASE = db;
-                            log("selected switched WeChat identity wxid=" + identity.wxid
-                                    + " path=" + databasePath(db));
-                            return db;
-                        }
-                        if (identityDatabase == null) {
-                            identityDatabase = db;
-                        }
-                    }
-                    JSONArray contacts = readContacts(db, config);
-                    if (contacts.length() > 0) {
-                        if (contactDatabase == null) {
-                            contactDatabase = db;
-                            if (verboseScanLog) {
-                                log("found contact database candidate path=" + databasePath(db)
-                                        + " contacts=" + contacts.length());
-                            }
-                        }
-                    }
-                    if (verboseScanLog) {
-                        log("contact database candidate empty path=" + databasePath(db));
-                    }
-                } catch (Throwable ignored) {
-                    if (verboseScanLog) {
-                        log("contact database candidate failed path=" + databasePath(db)
-                                + " error=" + shortError(ignored));
-                    }
-                }
-            }
-            if (identityDatabase != null) {
-                LAST_DATABASE = identityDatabase;
-                return identityDatabase;
-            }
-            if (contactDatabase != null) {
-                LAST_DATABASE = contactDatabase;
-                log("captured WeChat database from active set path=" + databasePath(contactDatabase));
-                return contactDatabase;
-            }
-        } catch (Throwable t) {
-            log("contact database scan failed: " + shortError(t));
+            logAccountScan("current-account database pending: " + shortError(t));
         }
         return null;
     }
 
-    private static boolean shouldLogContactScan() {
-        long now = System.currentTimeMillis();
-        if (now - LAST_CONTACT_SCAN_LOG_AT < 60000L) {
-            return false;
+    private static Object[] activeDatabases() throws Exception {
+        ClassLoader loader = runtimeClassLoader(WECHAT_CLASS_LOADER);
+        Class<?> dbClass = findClass(loader, "com.tencent.wcdb.database.SQLiteDatabase");
+        Object active = findField(dbClass, "sActiveDatabases").get(null);
+        if (!(active instanceof Map)) {
+            return new Object[0];
         }
-        LAST_CONTACT_SCAN_LOG_AT = now;
-        return true;
+        synchronized (active) {
+            return ((Map<?, ?>) active).keySet().toArray();
+        }
     }
 
-    private static Object findContactDatabaseOnMainThread(final BridgeConfig config) {
-        if (Looper.myLooper() == Looper.getMainLooper()) {
-            return findContactDatabase(config);
-        }
-        FutureTask<Object> task = new FutureTask<>(new Callable<Object>() {
-            @Override
-            public Object call() {
-                return findContactDatabase(config);
-            }
-        });
-        new Handler(Looper.getMainLooper()).post(task);
+    private static boolean supportsQuery(Object db, String query) {
+        Object cursor = null;
         try {
-            return task.get();
+            cursor = rawQuery(db, query, new String[0]);
+            return cursor != null;
         } catch (Throwable t) {
-            log("contact database main-thread scan failed: " + shortError(t));
-            return null;
+            return false;
+        } finally {
+            closeQuietly(cursor);
+        }
+    }
+
+    private static void logAccountScan(String message) {
+        long now = System.currentTimeMillis();
+        if (now - LAST_CONTACT_SCAN_LOG_AT > 60000L) {
+            LAST_CONTACT_SCAN_LOG_AT = now;
+            log(message);
         }
     }
 
@@ -2146,31 +2459,90 @@ public final class HookEntry implements IXposedHookLoadPackage {
         }
     }
 
-    private static void pollOutbox(BridgeConfig config, ClassLoader classLoader) throws Exception {
+    private static boolean pollOutbox(BridgeConfig config, ClassLoader classLoader) throws Exception {
+        AccountSession session = config.runtimeAccount.session;
         String body = "{"
                 + "\"api_key\":\"" + json(config.apiKey) + "\","
                 + "\"device\":\"" + json(config.device) + "\","
                 + "\"wxid\":\"" + json(config.selfWxid) + "\","
+                + "\"account_session\":\"" + json(session.id) + "\","
                 + "\"limit\":" + config.pollLimit
                 + "}";
+        long started = System.currentTimeMillis();
         String response = postJson(config, "/module/outbox/poll", body);
+        logSlowOutboxStage("poll", 0, started);
         JSONObject root = new JSONObject(response);
         JSONArray items = root.optJSONArray("items");
+        if (!root.optBoolean("ok") || !root.has("items") || (items == null && !root.isNull("items"))) {
+            return false;
+        }
+        OutboxReceipts receipts = openOutboxReceipts(config, session);
         if (items == null || items.length() == 0) {
-            return;
+            return retryOutboxReceipt(config, session, receipts);
         }
 
-        JSONArray ackItems = handleOutboxItems(items, classLoader);
+        JSONArray ackItems = handleOutboxItems(items, classLoader, config, session, receipts);
         if (ackItems.length() == 0) {
-            return;
+            return false;
+        }
+        return postOutboxAck(config, session, receipts, ackItems);
+    }
+
+    private static boolean retryOutboxReceipt(BridgeConfig config, AccountSession session, OutboxReceipts receipts) throws Exception {
+        OutboxReceipts.ExactReceipt retry = receipts.takeRetry();
+        if (retry == null) return false;
+        JSONObject ack = new JSONObject();
+        ack.put("id", retry.taskId);
+        ack.put("status", "sent");
+        ack.put("chat_record_id", retry.recordId);
+        return postOutboxAck(config, session, receipts, new JSONArray().put(ack));
+    }
+
+    private static boolean postOutboxAck(BridgeConfig config, AccountSession session, OutboxReceipts receipts,
+                                         JSONArray ackItems) throws Exception {
+        if (CURRENT_ACCOUNT != config.runtimeAccount || config.runtimeAccount.session != session) {
+            throw new IllegalStateException("Outbox ACK session changed");
         }
         JSONObject ackBody = new JSONObject();
         ackBody.put("api_key", config.apiKey);
         ackBody.put("device", config.device);
         ackBody.put("wxid", config.selfWxid);
+        ackBody.put("account_session", session.id);
         ackBody.put("items", ackItems);
-        postJson(config, "/module/outbox/ack", ackBody.toString());
+        long started = System.currentTimeMillis();
+        String ackResponse = postJson(config, "/module/outbox/ack", ackBody.toString());
+        logSlowOutboxStage("ack", ackItems.getJSONObject(0).optLong("id", 0), started);
+        return confirmOutboxReceipts(new JSONObject(ackResponse), config, receipts);
     }
+
+    private static OutboxReceipts openOutboxReceipts(BridgeConfig config, AccountSession session) {
+        if (CURRENT_ACCOUNT != config.runtimeAccount || config.runtimeAccount.session != session) {
+            throw new IllegalStateException("Outbox receipt session changed");
+        }
+        return OutboxReceipts.open(bridgeContext(), session, config.baseUrl, config.device, config.selfWxid);
+    }
+
+    private static boolean confirmOutboxReceipts(JSONObject response, BridgeConfig config, OutboxReceipts receipts) {
+        JSONArray items = response.optJSONArray("items");
+        if (!response.optBoolean("ok") || items == null) return false;
+        boolean confirmed = false;
+        for (int i = 0; i < items.length(); i++) {
+            JSONObject row = items.optJSONObject(i);
+            if (row != null && config.device.equals(row.optString("device"))
+                    && config.selfWxid.equals(row.optString("owner_wxid"))) {
+                confirmed |= receipts.confirmed(row.optLong("id"), row.optString("status"), row.optLong("chat_record_id"));
+            }
+        }
+        return confirmed;
+    }
+
+    private static void logSlowOutboxStage(String stage, long id, long started) {
+        long elapsed = System.currentTimeMillis() - started;
+        if (elapsed >= 5000L) {
+            log("outbox slow stage=" + stage + " id=" + id + " elapsed_ms=" + elapsed);
+        }
+    }
+
 
     private static boolean runOutboxWebSocket(BridgeConfig config, ClassLoader classLoader) {
         if (!supportsWebSocket(config)) {
@@ -2180,18 +2552,22 @@ public final class HookEntry implements IXposedHookLoadPackage {
             websocketLoop(config, classLoader);
         } catch (Throwable t) {
             logWebSocketFailure("outbox websocket unavailable: " + shortError(t));
+            reportDiagnostic(config, "outbox-ws", shortError(t));
         }
         return false;
     }
 
     private static void websocketLoop(BridgeConfig config, ClassLoader classLoader) throws Exception {
+        AccountSession session = config.runtimeAccount.session;
+        OutboxReceipts receipts = null;
         GatewayEndpoint endpoint = GatewayEndpoint.parse(config.baseUrl);
         String host = endpoint.host();
         String hostHeader = endpoint.hostHeader();
         String path = endpoint.requestPath("/module/outbox/ws")
                 + "?api_key=" + urlEncode(config.apiKey)
                 + "&device=" + urlEncode(config.device)
-                + "&wxid=" + urlEncode(config.selfWxid);
+                + "&wxid=" + urlEncode(config.selfWxid)
+                + "&account_session=" + urlEncode(session.id);
         byte[] nonce = new byte[16];
         new SecureRandom().nextBytes(nonce);
         String key = Base64.encodeToString(nonce, Base64.NO_WRAP);
@@ -2214,7 +2590,7 @@ public final class HookEntry implements IXposedHookLoadPackage {
             writeWebSocketText(output, "{\"type\":\"poll\"}");
 
             while (true) {
-                if (configChanged(config)) {
+                if (config.runtimeAccount.session != session || configChanged(config)) {
                     log("outbox websocket config or WeChat identity changed; reconnect");
                     return;
                 }
@@ -2235,7 +2611,10 @@ public final class HookEntry implements IXposedHookLoadPackage {
                 JSONObject root = new JSONObject(new String(frame.payload, StandardCharsets.UTF_8));
                 String type = root.optString("type", "");
                 if ("outbox".equals(type)) {
-                    JSONArray ackItems = handleOutboxItems(root.optJSONArray("items"), classLoader);
+                    JSONArray items = root.optJSONArray("items");
+                    if (items == null || items.length() == 0) continue;
+                    if (receipts == null) receipts = openOutboxReceipts(config, session);
+                    JSONArray ackItems = handleOutboxItems(items, classLoader, config, session, receipts);
                     if (ackItems.length() > 0) {
                         JSONObject ackBody = new JSONObject();
                         ackBody.put("type", "ack");
@@ -2243,14 +2622,24 @@ public final class HookEntry implements IXposedHookLoadPackage {
                         ack.put("api_key", config.apiKey);
                         ack.put("device", config.device);
                         ack.put("wxid", config.selfWxid);
+                        ack.put("account_session", session.id);
                         ack.put("items", ackItems);
                         ackBody.put("ack", ack);
                         writeWebSocketText(output, ackBody.toString());
                     }
-                } else if ("ready".equals(type)) {
+                } else if ("ack".equals(type) && receipts != null) {
+                    confirmOutboxReceipts(root, config, receipts);
+                } else if ("ready".equals(type) && root.optBoolean("ok")) {
                     log("outbox websocket ready");
+                    receipts = openOutboxReceipts(config, session);
+                    retryOutboxReceipt(config, session, receipts);
                 } else if ("error".equals(type)) {
-                    log("outbox websocket server error: " + root.optString("error", ""));
+                    String error = root.optString("error", "");
+                    log("outbox websocket server error: " + error);
+                    if (error.contains("account session conflict")) {
+                        FORCE_REREGISTER = true;
+                        return;
+                    }
                 }
             }
         }
@@ -2264,12 +2653,11 @@ public final class HookEntry implements IXposedHookLoadPackage {
         // A WeChat account switch updates CURRENT_WXID without changing module config.
         // Close the old stream so the outer worker can register and reconnect with the
         // new account identity instead of continuing to lease the old session.
-        return !isBlank(CURRENT_WXID)
-                && !isBlank(config.selfWxid)
-                && !CURRENT_WXID.equals(config.selfWxid);
+        return !isCurrentAccount(config.runtimeAccount);
     }
 
-    private static JSONArray handleOutboxItems(JSONArray items, ClassLoader classLoader) throws Exception {
+    private static JSONArray handleOutboxItems(JSONArray items, ClassLoader classLoader, BridgeConfig config,
+                                               AccountSession session, OutboxReceipts receipts) throws Exception {
         JSONArray ackItems = new JSONArray();
         if (items == null) {
             return ackItems;
@@ -2282,7 +2670,14 @@ public final class HookEntry implements IXposedHookLoadPackage {
             if (id <= 0 || isBlank(wxid) || isBlank(text)) {
                 continue;
             }
-            SendResult result = sendText(classLoader, wxid, text);
+            if (!config.selfWxid.equals(item.optString("owner_wxid", ""))
+                    || !config.device.equals(item.optString("device", ""))
+                    || config.runtimeAccount.session != session || !isCurrentAccount(config.runtimeAccount)) {
+                throw new IllegalStateException("Outbox account scope changed");
+            }
+            long started = System.currentTimeMillis();
+            SendResult result = receipts.deliver(id, () -> sendText(classLoader, wxid, text, config.runtimeAccount));
+            logSlowOutboxStage("send", id, started);
             JSONObject ack = new JSONObject();
             ack.put("id", id);
             ack.put("status", result.ok ? "sent" : "failed");
@@ -2301,6 +2696,10 @@ public final class HookEntry implements IXposedHookLoadPackage {
         String headers = readHttpHeaders(input);
         String[] lines = headers.split("\r\n");
         if (lines.length == 0 || !lines[0].contains("101")) {
+            if (lines.length > 0 && lines[0].contains(" 409")) {
+                // account_session_conflict or device_session_active: re-check the role.
+                FORCE_REREGISTER = true;
+            }
             throw new IOException("websocket upgrade failed: " + (lines.length == 0 ? "" : lines[0]));
         }
         String accept = "";
@@ -2496,7 +2895,7 @@ public final class HookEntry implements IXposedHookLoadPackage {
         log(message);
     }
 
-    private static SendResult sendText(ClassLoader classLoader, String wxid, String text) {
+    private static SendResult sendText(ClassLoader classLoader, String wxid, String text, final RuntimeAccount account) {
         final ClassLoader targetClassLoader = classLoader;
         final String targetWxid = wxid;
         final String targetText = text;
@@ -2504,6 +2903,9 @@ public final class HookEntry implements IXposedHookLoadPackage {
             final PreparedTextSend prepared = callOnMainThread(new Callable<PreparedTextSend>() {
                 @Override
                 public PreparedTextSend call() {
+                    if (!isCurrentAccount(account)) {
+                        return PreparedTextSend.completed(SendResult.failed("WeChat account changed before send"));
+                    }
                     return prepareTextSendOnWeChatThread(targetClassLoader, targetWxid, targetText);
                 }
             });
@@ -2521,6 +2923,9 @@ public final class HookEntry implements IXposedHookLoadPackage {
                             boolean queued = callOnMainThread(new Callable<Boolean>() {
                                 @Override
                                 public Boolean call() throws Exception {
+                                    if (!isCurrentAccount(account)) {
+                                        throw new IllegalStateException("WeChat account changed before queue submission");
+                                    }
                                     return executeSendBuilderRequest(request);
                                 }
                             });
@@ -2542,7 +2947,7 @@ public final class HookEntry implements IXposedHookLoadPackage {
                     SEND_QUEUE_MAX_ATTEMPTS,
                     SEND_QUEUE_RETRY_DELAY_MS);
             if (!accepted) {
-                LocalMessageConfirmation.Result confirmation = confirmLocalMessage(prepared.chatRecordId);
+                LocalMessageConfirmation.Result confirmation = confirmLocalMessage(prepared.chatRecordId, account);
                 if (confirmation == LocalMessageConfirmation.Result.SENT) {
                     log("sendText confirmed by local message status wxid=" + targetWxid
                             + " msgType=" + prepared.msgType
@@ -2571,7 +2976,7 @@ public final class HookEntry implements IXposedHookLoadPackage {
         }
     }
 
-    private static LocalMessageConfirmation.Result confirmLocalMessage(final long chatRecordId) throws Exception {
+    private static LocalMessageConfirmation.Result confirmLocalMessage(final long chatRecordId, final RuntimeAccount account) throws Exception {
         if (chatRecordId <= 0L) {
             return LocalMessageConfirmation.Result.TIMEOUT;
         }
@@ -2579,7 +2984,7 @@ public final class HookEntry implements IXposedHookLoadPackage {
                 new LocalMessageConfirmation.StatusReader() {
                     @Override
                     public int readStatus() throws Exception {
-                        return readLocalMessageStatus(chatRecordId);
+                        return readLocalMessageStatus(chatRecordId, account);
                     }
                 },
                 new LocalMessageConfirmation.Sleeper() {
@@ -2592,8 +2997,8 @@ public final class HookEntry implements IXposedHookLoadPackage {
                 SEND_QUEUE_RETRY_DELAY_MS);
     }
 
-    private static int readLocalMessageStatus(long chatRecordId) throws Exception {
-        Object db = LAST_DATABASE;
+    private static int readLocalMessageStatus(long chatRecordId, RuntimeAccount account) throws Exception {
+        Object db = findAccountDatabase(account, false);
         if (db == null) {
             return LocalMessageConfirmation.STATUS_UNKNOWN;
         }
@@ -3219,6 +3624,7 @@ public final class HookEntry implements IXposedHookLoadPackage {
                 ? decodeChunkedBody(bodyBytes)
                 : new String(bodyBytes, StandardCharsets.UTF_8);
         if (status < 200 || status >= 300) {
+            noteConflictStatus(path, status);
             throw new IllegalStateException("bridge returned HTTP " + status + ": " + responseBody);
         }
         return responseBody;
@@ -3280,6 +3686,7 @@ public final class HookEntry implements IXposedHookLoadPackage {
         String response = readResponse(status >= 200 && status < 300 ? connection.getInputStream() : connection.getErrorStream());
         connection.disconnect();
         if (status < 200 || status >= 300) {
+            noteConflictStatus(path, status);
             throw new IllegalStateException("bridge returned HTTP " + status + ": " + response);
         }
         return response;
@@ -3318,15 +3725,15 @@ public final class HookEntry implements IXposedHookLoadPackage {
     }
 
     private static boolean allowsHistoricalMessage(BridgeConfig config, long createTimeSeconds) {
-        if (HISTORICAL_MESSAGE_REPLAY_GUARD.allows(
+        if (config.runtimeAccount.replayGuard.allows(
                 System.currentTimeMillis(),
                 createTimeSeconds,
                 config.staleMessageGraceMs,
                 config.staleMessageReplayLimit)) {
             return true;
         }
-        if (!STALE_MESSAGE_REPLAY_LIMIT_LOGGED) {
-            STALE_MESSAGE_REPLAY_LIMIT_LOGGED = true;
+        if (!config.runtimeAccount.replayLimitLogged) {
+            config.runtimeAccount.replayLimitLogged = true;
             log("stale message replay limit reached; skipping additional historical inserts limit="
                     + config.staleMessageReplayLimit);
         }
@@ -3335,6 +3742,100 @@ public final class HookEntry implements IXposedHookLoadPackage {
 
     private static void log(String message) {
         BridgeLogger.log(message);
+    }
+
+    // --- Diagnostics upload (additive; never changes worker behaviour) ---
+
+    private static void reportDiagnostic(final BridgeConfig config, String stage, String message) {
+        try {
+            if (config == null || !config.enabled || isBlank(config.baseUrl)) {
+                return;
+            }
+            cc.wechat.observatory.gateway.DiagnosticsReporter.Report report =
+                    new cc.wechat.observatory.gateway.DiagnosticsReporter.Report();
+            report.apiKey = config.apiKey;
+            report.device = config.device;
+            report.wxid = config.selfWxid;
+            report.stage = stage;
+            report.message = message;
+            report.moduleVersion = BuildConfig.VERSION_NAME + "/" + BuildConfig.VERSION_CODE;
+            report.wechatVersion = wechatVersion();
+            report.android = "Android " + android.os.Build.VERSION.RELEASE + " sdk=" + android.os.Build.VERSION.SDK_INT
+                    + " " + android.os.Build.MANUFACTURER + " " + android.os.Build.MODEL;
+            DIAGNOSTICS.report(new cc.wechat.observatory.gateway.DiagnosticsReporter.Transport() {
+                @Override
+                public void post(String path, String body) throws Exception {
+                    postJson(config, path, body);
+                }
+            }, report, System.currentTimeMillis());
+        } catch (Throwable ignored) {
+            // Diagnostics must never affect the module.
+        }
+    }
+
+    private static void reportStartupOnce(BridgeConfig config) {
+        if (STARTUP_REPORTED.compareAndSet(false, true)) {
+            reportDiagnostic(config, "startup", isBlank(LAST_CAPABILITY_REPORT) ? "module started" : LAST_CAPABILITY_REPORT);
+        }
+    }
+
+    /** The WCDB hook failing means no worker ever starts, so report it from its own thread. */
+    private static void reportHookFailureLater(final String message) {
+        try {
+            Thread thread = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    if (!sleepOnce(20000L)) {
+                        return;
+                    }
+                    reportDiagnostic(BridgeConfig.load(bridgeContext()), "hook", message);
+                }
+            }, "wechat-observatory-hook-report");
+            thread.setDaemon(true);
+            thread.start();
+        } catch (Throwable ignored) {
+            // Diagnostics must never affect the module.
+        }
+    }
+
+    private static void noteOutboxStage(String stage) {
+        LAST_OUTBOX_STAGE = stage;
+        LAST_OUTBOX_PROGRESS_AT = System.currentTimeMillis();
+    }
+
+    /**
+     * Replies stop silently when WeChat's send stack never becomes ready or a
+     * delivery stage hangs, so report both from an independent thread.
+     */
+    private static void startOutboxWatchdog() {
+        if (!OUTBOX_WATCHDOG_STARTED.compareAndSet(false, true)) {
+            return;
+        }
+        Thread thread = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                while (true) {
+                    if (!sleepOnce(OUTBOX_QUIET_REPORT_MS)) {
+                        return;
+                    }
+                    try {
+                        if (!WECHAT_READY) {
+                            reportDiagnostic(BridgeConfig.load(bridgeContext()), "ready",
+                                    "WeChat send stack is not ready: " + LAST_READY_STATE);
+                        }
+                        long stale = System.currentTimeMillis() - LAST_OUTBOX_PROGRESS_AT;
+                        if (stale > OUTBOX_STALL_REPORT_MS) {
+                            reportDiagnostic(BridgeConfig.load(bridgeContext()), "outbox-stalled",
+                                    "reply delivery stalled at stage=" + LAST_OUTBOX_STAGE);
+                        }
+                    } catch (Throwable ignored) {
+                        // Diagnostics must never affect the module.
+                    }
+                }
+            }
+        }, "wechat-observatory-outbox-watchdog");
+        thread.setDaemon(true);
+        thread.start();
     }
 
 }
