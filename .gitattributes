@@ -3,3 +3,6 @@ web/admin/index.html text eol=lf
 internal/bridge/admin_dist/** text eol=lf
 # These files are packaged byte-for-byte by Android, including line endings.
 android-module/app/src/main/assets/** -text
+# Incident-specific recovery utilities are not part of distribution archives.
+tools/restore_*_owner_merge.py export-ignore
+tools/test_restore_*_owner_merge.py export-ignore

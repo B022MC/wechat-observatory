@@ -4,11 +4,21 @@
 
 | 分支或标签 | Android 模块 | 说明 |
 | --- | --- | --- |
-| `main` · `v20` | `0.1.19-outbox-keepalive-r2`（20） | 已交付的手机端源码基线，含账号隔离、发送记录、息屏取单和保活。配套看台支持账号会话、设备准入及指定设备的回执保护。 |
-| `fix/observatory-receipt-recovery` | v20 | 看台候选：发送确认与历史记录一致提交，支持按队列恢复确认；管理台切换聊天时隔离迟到响应。 |
-| `develop` · `v21-rc1` | `0.1.20-receipt-recovery-rc1`（21） | 包含看台候选，以及多条确认重试、重启后原会话确认和历史消息重试去重。已通过本地测试，尚未真机验收。 |
+| `main` · [v21](https://github.com/B022MC/wechat-observatory/releases/tag/v21) | `0.1.20-receipt-recovery-rc1`（21） | 已合并看台回执恢复、管理台聊天切换隔离及手机端断网重试。Android 为 RC1 构建，本地测试通过，尚未完成真机验收。 |
+| `v21-rc1` | `0.1.20-receipt-recovery-rc1`（21） | 本次合并前的开发快照，保留原始版本定位。 |
+| `v20` | `0.1.19-outbox-keepalive-r2`（20） | 上一版手机端源码，含账号隔离、发送记录、息屏取单和保活。 |
 
-标签用于定位源码，不代表已部署或已发布安装包。旧版服务端如果不能返回注册会话和代次，新版模块将无法完成注册。升级前请阅读 [账号会话说明](docs/account-session-isolation.md) 和 [部署说明](docs/deployment.md)，使用自己管理的服务地址和凭据。请勿提交运行配置、签名密钥、聊天数据或生产日志。
+### 下载和升级
+
+[v21 发布页](https://github.com/B022MC/wechat-observatory/releases/tag/v21) 提供 Android 已签名示例 APK、Linux AMD64 Docker 镜像和 `SHA256SUMS`。签名只用于与历史示例包保持兼容，建议自行构建并管理签名密钥。请先在隔离设备核验已装包的签名和模块适配情况。
+
+```sh
+sha256sum -c SHA256SUMS
+docker load -i wechat-observatory-0.1.20-receipt-recovery-rc1-linux-amd64.tar
+docker image inspect wechat-observatory:0.1.20-receipt-recovery-rc1
+```
+
+上述命令仅校验下载文件和导入镜像，不会启动服务。镜像内含 `wechat-observatory`、`wechat-observatory-db` 和 `bridge-admission-check`。升级前请备份数据库，阅读 [账号会话说明](docs/account-session-isolation.md)、[设备准入说明](docs/admission-coverage.md) 和 [部署说明](docs/deployment.md)。旧版服务端如果不能返回注册会话和代次，新版模块将无法完成注册。请明确配置自己管理的服务地址和凭据，勿提交运行配置、签名密钥、聊天数据或生产日志。
 
 Android 构建使用 JDK 21、Gradle 8.9、Android SDK 35。在 `android-module` 目录运行：
 
@@ -223,16 +233,19 @@ curl -H "X-Bridge-Password: your-admin-password" http://127.0.0.1:8088/api/api-k
 
 ## 验证
 
-```powershell
-go test ./...
-cd web/admin
-npm run build
-cd ../..
-cd android-module
-.\gradlew.bat :app:assembleDebug
-```
+先安装两个 Web 项目的依赖，再构建嵌入服务端的资源。Go 的 MySQL 集成用例需要单独的临时测试库，未配置时会跳过。Android 使用上文的 Gradle 命令。
 
-如果当前检出没有 `gradlew.bat`，请用 Android Studio 打开 `android-module` 构建，或先为项目补充 Gradle Wrapper。
+```powershell
+npm --prefix web/admin ci
+npm --prefix web/device ci
+npm --prefix web/admin run build
+npm --prefix web/device run build
+npm --prefix web/admin test
+npm --prefix web/admin run test:ui
+go mod verify
+go vet ./...
+go test -race ./...
+```
 
 ## 文档
 
